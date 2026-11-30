@@ -9,7 +9,7 @@ ghi sẵn từ `tests/fixtures/contract_prompts.json` (spec dòng 213).
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import httpx2
@@ -45,7 +45,9 @@ class _FakeServer:
     Trả lỗi theo cấu hình: `fail_times` lần đầu trả 500 rồi mới thành công;
     `fail_always` luôn trả 500; `fail_status` đổi mã lỗi (401 = lỗi vĩnh viễn,
     không thử lại). `payload` (tùy chọn) thay hẳn thân phản hồi 200 — dùng
-    cho ca phản hồi sai dạng.
+    cho ca phản hồi sai dạng. `texts` (tùy chọn) trả lần lượt từng nội
+    dung theo thứ tự gọi (hết danh sách thì lặp lại `canned_text`) — dùng
+    cho ca server trả rỗng rồi mới trả đúng.
     """
 
     def __init__(
@@ -58,6 +60,7 @@ class _FakeServer:
         fail_always: bool = False,
         fail_status: int = 200,
         payload: dict[str, Any] | None = None,
+        texts: Sequence[str] | None = None,
     ) -> None:
         self._canned_text = canned_text
         self._prompt_tokens = prompt_tokens
@@ -66,6 +69,7 @@ class _FakeServer:
         self._fail_always = fail_always
         self._fail_status = fail_status
         self._payload = payload
+        self._texts = list(texts) if texts is not None else []
         self.calls: list[httpx2.Request] = []
 
     def handler(self, request: httpx2.Request) -> httpx2.Response:
@@ -82,6 +86,7 @@ class _FakeServer:
         """Thân phản hồi chat completion đúng dạng OpenAI."""
         if self._payload is not None:
             return self._payload
+        text = self._texts.pop(0) if self._texts else self._canned_text
         payload: dict[str, Any] = {
             "id": "chatcmpl-gia",
             "object": "chat.completion",
@@ -90,7 +95,7 @@ class _FakeServer:
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": self._canned_text},
+                    "message": {"role": "assistant", "content": text},
                     "finish_reason": "stop",
                 }
             ],
@@ -388,6 +393,60 @@ def test_phan_hoi_rong_bi_tu_choi():
     )
     with pytest.raises(ModelCallError):
         model.complete("xin chào")
+
+
+def test_phan_hoi_rong_duoc_thu_lai_roi_thanh_cong():
+    # Server trả content rỗng một lần rồi trả JSON đúng schema: adapter
+    # thử lại và thành công (lỗi rỗng đã dừng vòng 11.2 ngày 30/11).
+    schema = {
+        "type": "object",
+        "properties": {"rules": {"type": "array"}},
+        "required": ["rules"],
+    }
+    server = _FakeServer("", texts=["", '{"rules": []}'])
+    model = OpenAICompatibleModel(
+        _client(server, base_url=CPU_BASE_URL),
+        model=MODEL_ID,
+        max_retries=2,
+        retry_base_delay_seconds=0.0,
+    )
+    result = model.complete("xin chào", json_schema=schema)
+    assert result.text == '{"rules": []}'
+    assert len(server.calls) == 2
+
+
+def test_phan_hoi_rong_het_luot_bao_hong():
+    # Server luôn trả rỗng: hết lượt thử lại thì báo hỏng.
+    server = _FakeServer("")
+    model = OpenAICompatibleModel(
+        _client(server, base_url=CPU_BASE_URL),
+        model=MODEL_ID,
+        max_retries=2,
+        retry_base_delay_seconds=0.0,
+    )
+    with pytest.raises(ModelCallError, match="rỗng"):
+        model.complete("xin chào")
+    assert len(server.calls) == 3  # 1 lần gọi + 2 lần thử lại
+
+
+def test_text_khong_phai_json_khong_thu_lai():
+    # Nội dung không rỗng mà sai JSON: báo hỏng ngay, không thử lại
+    # (đầu ra xác định với temperature 0 + seed cố định).
+    schema = {
+        "type": "object",
+        "properties": {"rules": {"type": "array"}},
+        "required": ["rules"],
+    }
+    server = _FakeServer("không phải json")
+    model = OpenAICompatibleModel(
+        _client(server, base_url=CPU_BASE_URL),
+        model=MODEL_ID,
+        max_retries=2,
+        retry_base_delay_seconds=0.0,
+    )
+    with pytest.raises(ModelCallError):
+        model.complete("xin chào", json_schema=schema)
+    assert len(server.calls) == 1
 
 
 def test_usage_thieu_tra_none():
