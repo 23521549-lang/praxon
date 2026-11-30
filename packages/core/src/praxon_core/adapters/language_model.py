@@ -9,7 +9,8 @@ qua cùng bộ test hợp đồng. SDK `openai` chỉ được import trong thư
 Thử lại (spec dòng 219): gọi mô hình hỏng thì thử lại có giãn cách; hết lượt
 thì báo hỏng bằng `ModelCallError` — bên gọi đánh dấu cả lô thất bại trong
 `run` rồi dừng, không nuốt lỗi. Chỉ lỗi tạm thời (mất kết nối, timeout, 429,
-lỗi 5xx) mới được thử lại; lỗi vĩnh viễn (sai khóa, sai yêu cầu) báo hỏng ngay.
+lỗi 5xx, phản hồi rỗng) mới được thử lại; lỗi vĩnh viễn (sai khóa, sai yêu
+cầu) báo hỏng ngay.
 Vòng thử lại của adapter là vòng duy nhất: client SDK được dựng với
 `max_retries=0` để hai vòng không nhân nhau.
 
@@ -17,7 +18,9 @@ JSON schema (rủi ro #3 của đề xuất 6.1): khi `complete` nhận `json_sc
 adapter gửi `response_format` cho server (llama-server chuyển schema thành
 GBNF và ép giải mã) VÀ kiểm lại object đã parse ở phía host bằng `jsonschema`
 — vì llama-server bỏ qua lặng lẽ tính năng schema nó không hỗ trợ. Phản hồi
-không parse được JSON hoặc không khớp schema thì báo hỏng, không trả chữ rác.
+không rỗng mà không parse được JSON hoặc không khớp schema thì báo hỏng,
+không trả chữ rác; phản hồi rỗng được thử lại như lỗi tạm thời (xem
+`complete`).
 """
 
 from __future__ import annotations
@@ -143,23 +146,38 @@ class OpenAICompatibleModel:
         seed: int | None = None,
         max_tokens: int | None = None,
     ) -> CompletionResult:
-        """Hoàn thành một prompt, thử lại lỗi tạm thời có giãn cách."""
-        response = self._create_with_retries(
-            prompt,
-            json_schema=json_schema,
-            temperature=temperature,
-            seed=seed,
-            max_tokens=max_tokens,
-        )
-        text = self._text_of(response)
-        if json_schema is not None:
-            self._validate_against_schema(text, json_schema)
-        usage = response.usage
-        return CompletionResult(
-            text=text,
-            prompt_tokens=usage.prompt_tokens if usage is not None else None,
-            completion_tokens=usage.completion_tokens if usage is not None else None,
-        )
+        """Hoàn thành một prompt, thử lại lỗi tạm thời có giãn cách.
+
+        Nội dung rỗng (server trả về mà không sinh chữ nào) được thử lại
+        như lỗi tạm thời: lần gọi đó không cho ra đầu ra để kiểm, và
+        server có thể trả bình thường ở lần sau. Nội dung không rỗng mà
+        sai JSON/schema thì báo hỏng ngay như cũ (đầu ra xác định với
+        temperature 0 + seed cố định, thử lại cũng ra y hệt).
+        """
+        attempts = 0
+        while True:
+            response = self._create_with_retries(
+                prompt,
+                json_schema=json_schema,
+                temperature=temperature,
+                seed=seed,
+                max_tokens=max_tokens,
+            )
+            text = self._text_of(response)
+            if text == "":
+                attempts += 1
+                if attempts > self._max_retries:
+                    raise ModelCallError(f"phản hồi mô hình rỗng sau {attempts} lần thử")
+                time.sleep(self._retry_base_delay_seconds * (2 ** (attempts - 1)))
+                continue
+            if json_schema is not None:
+                self._validate_against_schema(text, json_schema)
+            usage = response.usage
+            return CompletionResult(
+                text=text,
+                prompt_tokens=usage.prompt_tokens if usage is not None else None,
+                completion_tokens=usage.completion_tokens if usage is not None else None,
+            )
 
     def _create_with_retries(
         self,
