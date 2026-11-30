@@ -957,6 +957,7 @@ def test_trace_batch_prompt_khong_doi_khi_sua_prompt_tai_lieu():
     assert prompt == (
         "Đề xuất luật thứ tự Declare (response/precedence) từ các trace sau.\n"
         "Chỉ đề xuất luật có bằng chứng trong trace; trả JSON theo lược đồ.\n"
+        "Tối đa 15 luật.\n"
         "\n"
         "Trace (case_id: hoạt động theo thứ tự):\n"
         "- case-1: A -> B\n"

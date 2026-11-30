@@ -421,6 +421,7 @@ def _trace_batch_prompt(batch: Sequence[Trajectory], facts: Sequence[FactRead]) 
     lines = [
         "Đề xuất luật thứ tự Declare (response/precedence) từ các trace sau.",
         "Chỉ đề xuất luật có bằng chứng trong trace; trả JSON theo lược đồ.",
+        "Tối đa 15 luật.",
         "",
         "Trace (case_id: hoạt động theo thứ tự):",
     ]
