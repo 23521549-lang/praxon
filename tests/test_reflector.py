@@ -963,7 +963,8 @@ def test_trace_batch_prompt_khong_doi_khi_sua_prompt_tai_lieu():
         "- case-1: A -> B\n"
         "\n"
         "Fact hiện hành (đừng đề xuất lại):\n"
-        "Chưa có fact nào."
+        "Chưa có fact nào.\n"
+        "/no_think"
     )
 
 
