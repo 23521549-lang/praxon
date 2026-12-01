@@ -433,6 +433,7 @@ def _trace_batch_prompt(batch: Sequence[Trajectory], facts: Sequence[FactRead]) 
     lines.append("")
     lines.append("Fact hiện hành (đừng đề xuất lại):")
     lines.append(_facts_block(facts))
+    lines.append("/no_think")
     return "\n".join(lines)
 
 
