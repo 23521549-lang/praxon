@@ -43,10 +43,10 @@ from praxon_core.learning.curator import (
     to_candidate,
 )
 from praxon_core.learning.declare_schema import (
-    DECLARE_OUTPUT_SCHEMA,
     DeclareRule,
     ReflectorOutputError,
     document_output_schema,
+    trace_output_schema,
 )
 from praxon_core.learning.generator import EpisodeRow, Trajectory
 from praxon_core.learning.measures import Measures
@@ -474,10 +474,20 @@ def test_reflect_chia_lo_theo_batch_size():
     assert "c5" in _prompt(server.calls[2]) and "c1" not in _prompt(server.calls[2])
 
 
-def test_vuot_tran_thi_cat_khong_tran():
-    """Mô hình trả 5 luật, trần 2 → chỉ 2 luật đầu, giữ thứ tự mô hình."""
+def test_vuot_tran_thi_lo_that_bai():
+    """Trần cứng ở schema (FIX 4): mô hình trả 5 luật, trần 2 → lô thất bại.
+
+    Trần số luật mỗi lô là một phần của hợp đồng lược đồ (`maxItems`
+    trong schema gửi server + kiểm ở host), không còn là cắt sau parse:
+    đầu ra vượt trần vi phạm lược đồ nên cả lô thất bại như mọi vi
+    phạm lược đồ khác (bất biến 3). Đúng trần thì qua, giữ thứ tự mô hình.
+    """
     rules = [_rule(target=target) for target in ["B", "C", "D", "E", "F"]]
     model, _server = _model([_rules_text(*rules)])
+    reflector = Reflector(model, max_insights_per_batch=2)
+    with pytest.raises(ReflectorBatchError):
+        reflector.reflect([_trajectory("c1", ["A", "B"])], [])
+    model, _server = _model([_rules_text(*rules[:2])])
     reflector = Reflector(model, max_insights_per_batch=2)
     result = reflector.reflect([_trajectory("c1", ["A", "B"])], [])
     assert [insight.canonical_key for insight in result.insights] == [
@@ -487,8 +497,8 @@ def test_vuot_tran_thi_cat_khong_tran():
 
 
 def test_tran_ap_dung_tung_lo():
-    """Trần tính theo từng lô: 2 lô, mỗi lô 3 luật, trần 2 → 4 insight."""
-    rules = [_rule(target=target) for target in ["B", "C", "D"]]
+    """Trần tính theo từng lô: 2 lô, mỗi lô đúng trần 2 luật → 4 insight."""
+    rules = [_rule(target=target) for target in ["B", "C"]]
     model, _server = _model([_rules_text(*rules)])
     reflector = Reflector(model, batch_size=1, max_insights_per_batch=2)
     trajectories = [_trajectory("c1", ["A", "B"]), _trajectory("c2", ["A", "B"])]
@@ -581,14 +591,14 @@ def test_prompt_chua_trace_va_fact_hien_hanh():
 
 
 def test_reflector_gui_dung_schema_cho_adapter():
-    """Reflector truyền đúng DECLARE_OUTPUT_SCHEMA làm response_format."""
+    """Reflector truyền schema trace có trần cứng (maxItems = trần cấu hình)."""
     model, server = _model([_rules_text(_rule())])
     reflector = Reflector(model)
     reflector.reflect([_trajectory("c1", ["A", "B"])], [])
     body = json.loads(server.calls[0].content.decode("utf-8"))
     assert body["response_format"] == {
         "type": "json_schema",
-        "json_schema": {"name": "response", "schema": DECLARE_OUTPUT_SCHEMA},
+        "json_schema": {"name": "response", "schema": trace_output_schema(max_rules=20)},
     }
 
 
@@ -953,11 +963,11 @@ def test_reflect_document_trich_dan_rong_loi_luoc_do():
 
 def test_trace_batch_prompt_khong_doi_khi_sua_prompt_tai_lieu():
     """Hồi quy: prompt đường trace không đổi khi sửa prompt tài liệu."""
-    prompt = _trace_batch_prompt([_trajectory("case-1", ["A", "B"])], [])
+    prompt = _trace_batch_prompt([_trajectory("case-1", ["A", "B"])], [], max_rules=20)
     assert prompt == (
         "Đề xuất luật thứ tự Declare (response/precedence) từ các trace sau.\n"
         "Chỉ đề xuất luật có bằng chứng trong trace; trả JSON theo lược đồ.\n"
-        "Tối đa 15 luật.\n"
+        "Tối đa 20 luật.\n"
         "\n"
         "Trace (case_id: hoạt động theo thứ tự):\n"
         "- case-1: A -> B\n"
@@ -966,6 +976,20 @@ def test_trace_batch_prompt_khong_doi_khi_sua_prompt_tai_lieu():
         "Chưa có fact nào.\n"
         "/no_think"
     )
+
+
+def test_reflect_gui_schema_tran_cung_theo_cau_hinh():
+    """Đường trace: schema có maxItems = trần cấu hình, prompt ghi cùng trần (FIX 4)."""
+    rule = _rule(activation="A", target="B")
+    model = _StubModelSequence([_rules_text(rule)])
+    reflector = Reflector(model, max_insights_per_batch=3)
+    result = reflector.reflect([_trajectory("case-1", ["A", "B"])], [])
+    assert [insight.canonical_key for insight in result.insights] == ["response(A, B)"]
+    assert len(model.calls) == 1
+    call = model.calls[0]
+    assert call["json_schema"] == trace_output_schema(max_rules=3)
+    assert call["json_schema"]["properties"]["rules"]["maxItems"] == 3
+    assert "Tối đa 3 luật." in call["prompt"]
 
 
 # --- Schema enum đường tài liệu (lần thử 5, 9.1) ---

@@ -409,6 +409,58 @@ def test_document_schema_max_rules_khong_hop_le_thi_loi(max_rules):
         document_output_schema(max_rules=max_rules)
 
 
+# --- Schema đường trace có trần cứng (FIX 4, lỗi 11.2 P1 01/12/2026) ---
+
+
+def test_trace_schema_max_rules_gioi_han_mang_rules():
+    """`max_rules=2`: mảng `rules` có `maxItems = 2` — 2 luật parse được, 3 luật bị chặn."""
+    from praxon_core.learning.declare_schema import trace_output_schema
+
+    schema = trace_output_schema(max_rules=2)
+    assert schema["properties"]["rules"]["maxItems"] == 2
+    one = _rule(activation="A", target="B")
+    two = _rule(activation="B", target="C")
+    rules = parse_reflector_output(json.dumps({"rules": [one, two]}), schema=schema)
+    assert len(rules) == 2
+    three = _rule(activation="C", target="D")
+    with pytest.raises(ReflectorOutputError):
+        parse_reflector_output(json.dumps({"rules": [one, two, three]}), schema=schema)
+
+
+def test_trace_schema_khong_max_rules_thi_khong_co_max_items():
+    """Không truyền `max_rules` thì schema trace như hằng chung: không có `maxItems`."""
+    from praxon_core.learning.declare_schema import trace_output_schema
+
+    schema = trace_output_schema()
+    assert "maxItems" not in schema["properties"]["rules"]
+    assert schema == DECLARE_OUTPUT_SCHEMA
+
+
+@pytest.mark.parametrize("max_rules", [0, -1])
+def test_trace_schema_max_rules_khong_hop_le_thi_loi(max_rules):
+    """`max_rules` phải >= 1 khi được đặt; 0 hay âm là lỗi lập trình, lộ ngay."""
+    from praxon_core.learning.declare_schema import trace_output_schema
+
+    with pytest.raises(ValueError, match="max_rules phải >= 1"):
+        trace_output_schema(max_rules=max_rules)
+
+
+def test_trace_schema_khong_sua_hang_chung():
+    """Builder trả bản sao sâu: sửa schema trả về không đổi `DECLARE_OUTPUT_SCHEMA`."""
+    from praxon_core.learning.declare_schema import trace_output_schema
+
+    schema = trace_output_schema(max_rules=2)
+    schema["properties"]["rules"]["maxItems"] = 99
+    schema["properties"]["rules"]["items"]["properties"]["template"]["enum"].append("x")
+    assert "maxItems" not in DECLARE_OUTPUT_SCHEMA["properties"]["rules"]
+    assert (
+        "x"
+        not in DECLARE_OUTPUT_SCHEMA["properties"]["rules"]["items"]["properties"]["template"][
+            "enum"
+        ]
+    )
+
+
 def _grounded_combos() -> list[tuple[tuple[str, str, str], str]]:
     """Hai combo có căn cứ giả (một cặp, hai câu nguồn khác nhau)."""
     return [

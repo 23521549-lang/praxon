@@ -69,6 +69,7 @@ from praxon_core.learning.declare_schema import (
     document_output_schema,
     grounded_combo_output_schema,
     parse_reflector_output,
+    trace_output_schema,
 )
 from praxon_core.learning.generator import Trajectory
 from praxon_core.settings import Settings
@@ -163,7 +164,10 @@ class Reflector:
         tokens_out = 0
         for start in range(0, len(ordered), self._batch_size):
             batch = ordered[start : start + self._batch_size]
-            rules, batch_in, batch_out = self._call_model(_trace_batch_prompt(batch, facts))
+            rules, batch_in, batch_out = self._call_model(
+                _trace_batch_prompt(batch, facts, max_rules=self._max_insights_per_batch),
+                json_schema=trace_output_schema(max_rules=self._max_insights_per_batch),
+            )
             tokens_in += batch_in
             tokens_out += batch_out
             insights.extend(
@@ -416,12 +420,21 @@ def _attributes_text(attributes: dict[str, Any]) -> str:
     return " [" + ", ".join(parts) + "]"
 
 
-def _trace_batch_prompt(batch: Sequence[Trajectory], facts: Sequence[FactRead]) -> str:
-    """Prompt cho một lô trajectory: trace + fact hiện hành."""
+def _trace_batch_prompt(
+    batch: Sequence[Trajectory], facts: Sequence[FactRead], *, max_rules: int
+) -> str:
+    """Prompt cho một lô trajectory: trace + fact hiện hành.
+
+    `max_rules` là trần số luật mỗi lô (tham số cấu hình của Reflector,
+    bất biến 4): dòng trần trong prompt và `maxItems` của schema cùng
+    sinh từ một giá trị này — prompt là chỉ dẫn mềm, schema là chặn
+    cứng ở tầng giải mã (lỗi 11.2 P1 01/12/2026: chỉ dẫn mềm bị bỏ
+    qua, liệt kê tới đầy context làm JSON bị cắt cụt).
+    """
     lines = [
         "Đề xuất luật thứ tự Declare (response/precedence) từ các trace sau.",
         "Chỉ đề xuất luật có bằng chứng trong trace; trả JSON theo lược đồ.",
-        "Tối đa 15 luật.",
+        f"Tối đa {max_rules} luật.",
         "",
         "Trace (case_id: hoạt động theo thứ tự):",
     ]
