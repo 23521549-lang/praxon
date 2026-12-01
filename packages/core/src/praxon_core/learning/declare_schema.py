@@ -28,9 +28,14 @@ host bằng `jsonschema` — rồi gọi `parse_reflector_output` để lấy da
 sách `DeclareRule` có kiểu. Khóa đệm (spec dòng 189) băm schema này, nên
 đổi schema là đổi khóa đệm.
 
-Không có `maxItems` cho `rules`: trần số insight mỗi lô là tham số cấu
-hình của Reflector (bất biến 4, task 6.4), không phải hằng của schema —
-hard-code nó ở đây là hard-code số chính sách.
+Không có `maxItems` cho `rules` trong hằng `DECLARE_OUTPUT_SCHEMA`: trần
+số insight mỗi lô là tham số cấu hình của Reflector (bất biến 4, task
+6.4), không phải hằng của schema — hard-code nó ở đây là hard-code số
+chính sách. Builder `trace_output_schema` nhận `max_rules` từ bên gọi
+(Reflector truyền `max_insights_per_batch` của cấu hình) và đặt
+`maxItems` vào bản sao — llama-server chuyển thành GBNF nên mô hình
+không thể liệt kê quá trần (lỗi 11.2 P1 01/12/2026: trần mềm trong
+prompt bị bỏ qua, liệt kê tới đầy context làm JSON bị cắt cụt).
 
 Mỗi luật phải kèm `source`: trích dẫn nguyên văn (một câu hoặc một phần
 câu) trong đoạn mà luật đó lấy từ đó, là lần thử 2 chống liệt kê từ vựng
@@ -80,6 +85,7 @@ __all__ = [
     "document_rule_schema",
     "grounded_combo_output_schema",
     "parse_reflector_output",
+    "trace_output_schema",
     "validate_reflector_output",
 ]
 
@@ -173,6 +179,27 @@ def document_output_schema(
         "required": ["rules"],
         "additionalProperties": False,
     }
+
+
+def trace_output_schema(*, max_rules: int | None = None) -> dict[str, Any]:
+    """Trả schema đầu ra cho đường trace: luật theo `DECLARE_RULE_SCHEMA`.
+
+    Giống `DECLARE_OUTPUT_SCHEMA` nhưng `max_rules` giới hạn số luật
+    trong mảng `rules` bằng `maxItems` — llama-server chuyển thành GBNF
+    nên mô hình không thể liệt kê quá trần (lỗi 11.2 P1 01/12/2026:
+    trần mềm trong prompt bị bỏ qua ở một lô, liệt kê tới đầy context
+    làm JSON bị cắt cụt, cả lô thất bại). `max_rules` là tham số của
+    bên gọi — Reflector truyền `max_insights_per_batch` từ cấu hình
+    (bất biến 4), không phải hằng chính sách hard-code; không truyền
+    thì không giới hạn, như hằng chung. Mỗi lần gọi dựng dict mới
+    (bản sao sâu) — hằng `DECLARE_OUTPUT_SCHEMA` không bị đổi tại chỗ.
+    """
+    if max_rules is not None and max_rules < 1:
+        raise ValueError(f"max_rules phải >= 1 khi được đặt, nhận {max_rules}")
+    schema = copy.deepcopy(DECLARE_OUTPUT_SCHEMA)
+    if max_rules is not None:
+        schema["properties"]["rules"]["maxItems"] = max_rules
+    return schema
 
 
 #: Một combo có căn cứ cho A2-full (port từ thí nghiệm loop-back v2, 9.1):
