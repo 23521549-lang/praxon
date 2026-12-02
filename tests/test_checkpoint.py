@@ -458,7 +458,14 @@ def test_write_read_round_trip_giu_nguyen_tran_token():
 def test_checkpoint_cu_thieu_truong_vong_van_doc_duoc():
     store = MemoryStore()
     document = json.loads(_sample_checkpoint().model_dump_json())
-    for field in ("round_index", "promoted_keys", "duplicates_dropped", "seen_insight_keys"):
+    for field in (
+        "round_index",
+        "promoted_keys",
+        "duplicates_dropped",
+        "seen_insight_keys",
+        "round_facts",
+        "learned_keys",
+    ):
         document.pop(field, None)
     store.put("prefix/000002.json", json.dumps(document).encode("utf-8"))
     checkpoint = read_checkpoint(store, "prefix/000002.json")
@@ -466,6 +473,8 @@ def test_checkpoint_cu_thieu_truong_vong_van_doc_duoc():
     assert checkpoint.promoted_keys == ()
     assert checkpoint.duplicates_dropped == 0
     assert checkpoint.seen_insight_keys == ()
+    assert checkpoint.round_facts == ()
+    assert checkpoint.learned_keys == ()
 
 
 def test_khoa_checkpoint_theo_vong():

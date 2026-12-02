@@ -24,7 +24,7 @@ from typing import Protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 from praxon_core.learning.candidate import GovernorResult
-from praxon_core.learning.curator import Insight
+from praxon_core.learning.curator import FactRead, Insight
 from praxon_core.learning.generator import Trajectory
 from praxon_core.repositories.events import EventRow
 from praxon_core.repositories.facts import FactClose, FactRow
@@ -62,9 +62,13 @@ class Checkpoint(BaseModel):
     canonical_key)` đã nâng trial → active tích lũy tới vòng trước;
     `duplicates_dropped` là số insight trùng đã bỏ tích lũy toàn chuỗi;
     `seen_insight_keys` là khóa insight đã thấy trong vòng hiện tại (để
-    khử trùng chéo chunk chạy tiếp đúng sau resume). Cả bốn trường có
-    mặc định nên checkpoint viết trước gói 6S (thiếu trường) vẫn đọc
-    được như vòng 0 chưa nâng/bỏ gì.
+    khử trùng chéo chunk chạy tiếp đúng sau resume); `round_facts` là
+    tập fact đầu vòng hiện tại (fact đầu vào + fact học được từ các vòng
+    trước) và `learned_keys` là khóa trong tập đó đến từ fact học được —
+    resume giữa vòng sau dùng đúng hai trường này thay vì suy lại từ
+    `fact_rows` (hàng của vòng hiện tại lẫn với hàng vòng trước). Cả
+    sáu trường có mặc định nên checkpoint viết trước gói 6S (thiếu
+    trường) vẫn đọc được như vòng 0 chưa nâng/bỏ gì.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -94,6 +98,8 @@ class Checkpoint(BaseModel):
     promoted_keys: tuple[tuple[str, str], ...] = ()
     duplicates_dropped: int = Field(default=0, ge=0)
     seen_insight_keys: tuple[tuple[str, str], ...] = ()
+    round_facts: tuple[FactRead, ...] = ()
+    learned_keys: tuple[tuple[str, str], ...] = ()
 
 
 class CheckpointStore(Protocol):
