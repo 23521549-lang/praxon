@@ -7,8 +7,10 @@ B2). Khởi động lại thì đọc checkpoint mới nhất, chạy tiếp t�
 
 Checkpoint là một model Pydantic có `version` (hiện là 1): reader từ chối
 version lạ bằng lỗi rõ, không đoán format cũ (rủi ro R3 trong đề xuất).
-Khóa checkpoint mã số case đã xong (`{prefix}/{cases_done:06d}.json`) nên
-checkpoint mới nhất là khóa lớn nhất — không cần đọc nội dung để so sánh.
+Khóa checkpoint mã vòng + số case đã xong (`{prefix}/{cases_done:06d}.json`
+cho vòng 0, `{prefix}/r{round_index:02d}-{cases_done:06d}.json` cho vòng
+sau) nên checkpoint mới nhất là khóa lớn nhất theo (vòng, case) — không cần
+đọc nội dung để so sánh.
 
 Module này thuần: chỉ định dạng + đọc/ghi qua `CheckpointStore` (Protocol),
 không biết store là local hay S3, không chạm DB, không gọi mô hình.
@@ -19,7 +21,7 @@ from __future__ import annotations
 import json
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from praxon_core.learning.candidate import GovernorResult
 from praxon_core.learning.curator import Insight
@@ -53,6 +55,16 @@ class Checkpoint(BaseModel):
     trường trần — cổng resume so hash này thay vì hash toàn phần để cho
     phép chạy tiếp khi chỉ khác trần. Mặc định `0`/`0`/`""` = checkpoint
     viết trước 10.4 (chưa có trần / chưa có hash-trừ-trần).
+
+    Chuỗi nhiều vòng (gói 6S S1, 02/12/2026): `round_index` là vòng hiện
+    tại của chuỗi (0 = vòng đầu; `cases_done` là tiến độ trong vòng đó,
+    không phải toàn chuỗi). `promoted_keys` là khóa `(scope,
+    canonical_key)` đã nâng trial → active tích lũy tới vòng trước;
+    `duplicates_dropped` là số insight trùng đã bỏ tích lũy toàn chuỗi;
+    `seen_insight_keys` là khóa insight đã thấy trong vòng hiện tại (để
+    khử trùng chéo chunk chạy tiếp đúng sau resume). Cả bốn trường có
+    mặc định nên checkpoint viết trước gói 6S (thiếu trường) vẫn đọc
+    được như vòng 0 chưa nâng/bỏ gì.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -78,6 +90,10 @@ class Checkpoint(BaseModel):
     token_budget_total: int = 0
     token_budget_reserve_per_call: int = 0
     config_hash_no_budget: str = ""
+    round_index: int = Field(default=0, ge=0)
+    promoted_keys: tuple[tuple[str, str], ...] = ()
+    duplicates_dropped: int = Field(default=0, ge=0)
+    seen_insight_keys: tuple[tuple[str, str], ...] = ()
 
 
 class CheckpointStore(Protocol):
@@ -109,19 +125,23 @@ def checkpoint_prefix(*, tenant_id: str, seed: int, config_hash: str, data_hash:
     return f"checkpoints/{tenant_id}/{seed}-{config_hash[:12]}-{data_hash[:12]}"
 
 
-def checkpoint_key(prefix: str, cases_done: int) -> str:
-    """Khóa của checkpoint: `{prefix}/{cases_done:06d}.json`.
+def checkpoint_key(prefix: str, cases_done: int, round_index: int = 0) -> str:
+    """Khóa của checkpoint: mã vòng hiện tại + số case đã xong trong vòng.
 
-    Số case đã xong nằm ngay trong khóa, đệm 0 tới 6 chữ số, nên thứ tự từ
-    điển của khóa cũng là thứ tự số case — checkpoint mới nhất là khóa lớn
-    nhất dưới tiền tố.
+    Vòng 0 giữ dạng cũ `{prefix}/{cases_done:06d}.json` (checkpoint viết
+    trước gói 6S vẫn đúng khóa); vòng sau dùng
+    `{prefix}/r{round_index:02d}-{cases_done:06d}.json`. Mã vòng vào khóa
+    để checkpoint vòng sau với ít case hơn không bị checkpoint vòng
+    trước nhiều case hơn che mất khi chọn checkpoint mới nhất.
     """
+    if round_index:
+        return f"{prefix}/r{round_index:02d}-{cases_done:06d}.json"
     return f"{prefix}/{cases_done:06d}.json"
 
 
 def write_checkpoint(store: CheckpointStore, checkpoint: Checkpoint, prefix: str) -> str:
     """Ghi checkpoint vào store, trả khóa đã ghi."""
-    key = checkpoint_key(prefix, len(checkpoint.cases_done))
+    key = checkpoint_key(prefix, len(checkpoint.cases_done), checkpoint.round_index)
     store.put(key, checkpoint.model_dump_json().encode("utf-8"))
     return key
 
@@ -151,31 +171,41 @@ def read_checkpoint(store: CheckpointStore, key: str) -> Checkpoint:
     return Checkpoint.model_validate(document)
 
 
-def _cases_done_of_key(key: str) -> int | None:
-    """Số case đã xong mã trong khóa checkpoint; khóa không đúng dạng thì `None`."""
+def _round_and_cases_of_key(key: str) -> tuple[int, int] | None:
+    """(vòng, số case đã xong) mã trong khóa checkpoint; khóa lạ thì `None`.
+
+    Dạng cũ `{cases:06d}.json` là vòng 0; dạng mới
+    `r{round:02d}-{cases:06d}.json` mã cả vòng. So sánh theo cặp này
+    cho thứ tự tiến độ chuỗi: vòng sau luôn mới hơn vòng trước bất kể
+    số case trong vòng.
+    """
     name = key.rsplit("/", 1)[-1]
     if not name.endswith(".json"):
         return None
     stem = name[:-5]
-    if not stem.isdigit():
-        return None
-    return int(stem)
+    if stem.isdigit():
+        return 0, int(stem)
+    if stem.startswith("r") and "-" in stem:
+        round_part, _, cases_part = stem[1:].partition("-")
+        if round_part.isdigit() and cases_part.isdigit():
+            return int(round_part), int(cases_part)
+    return None
 
 
 def read_latest_checkpoint(store: CheckpointStore, prefix: str) -> Checkpoint | None:
-    """Checkpoint mới nhất (số case đã xong lớn nhất) dưới `prefix`.
+    """Checkpoint mới nhất dưới `prefix`: (vòng, case đã xong) lớn nhất.
 
     Không có checkpoint nào dưới tiền tố thì `None`. Khóa không đúng dạng
     checkpoint (vd file lạ trong cùng thư mục) bị bỏ qua, không làm hỏng
     lần đọc.
     """
-    candidates: list[tuple[int, str]] = []
+    candidates: list[tuple[tuple[int, int], str]] = []
     for key in store.list_keys(prefix):
         if not key.startswith(prefix + "/"):
             continue
-        count = _cases_done_of_key(key)
-        if count is not None:
-            candidates.append((count, key))
+        position = _round_and_cases_of_key(key)
+        if position is not None:
+            candidates.append((position, key))
     if not candidates:
         return None
     return read_checkpoint(store, max(candidates)[1])
