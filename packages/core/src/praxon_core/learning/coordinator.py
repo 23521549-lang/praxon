@@ -389,8 +389,11 @@ class RoundOutcome:
     (mọi vòng, theo thứ tự nâng; fact tương ứng trong `fact_rows` mang
     `status="active"`); `duplicates_dropped` là tổng số insight trùng
     khóa đã bỏ trước Curator tích lũy toàn chuỗi (khử trùng chéo chunk
-    trong từng vòng). Chạy một vòng bằng `run_learning_round` (không
-    nâng cấp) thì `promoted_keys` rỗng.
+    trong từng vòng). `insights` giữ MỌI insight Reflector đề xuất, kể
+    cả insight trùng bị bỏ (hợp đồng cũ của outcome: `insights` là đầu
+    ra Reflector; số bị bỏ nằm ở `duplicates_dropped`). Chạy một vòng
+    bằng `run_learning_round` (không nâng cấp) thì `promoted_keys`
+    rỗng.
     """
 
     trajectories: tuple[Trajectory, ...]
@@ -538,11 +541,14 @@ def _run_chunk(
     hiện tại, do vòng ngoài giữ và truyền vào từng lô (hàm này cập nhật
     tại chỗ). Insight trùng khóa với insight đã thấy bị bỏ TRƯỚC Curator
     và đếm vào `duplicates_dropped` — Reflector đề xuất cùng một luật ở
-    nhiều lô không còn sinh candidate trùng lặp. Insight trùng với fact
-    đầu vào không bị bỏ ở đây (khóa fact không nằm trong tập đã thấy):
-    nó vẫn qua Curator thành CONFIRM như cũ. `canonical_key` đã mã cả
-    template + activation + target + condition; `scope` đi kèm vì cùng
-    một luật ở phạm vi tenant và global là hai candidate khác nhau.
+    nhiều lô không còn sinh candidate trùng lặp. `insights` của kết quả
+    vẫn giữ mọi insight Reflector đề xuất (kể cả insight bị bỏ) để hợp
+    đồng outcome cũ không đổi; chỉ candidate/fact mới bị khử trùng.
+    Insight trùng với fact đầu vào không bị bỏ ở đây (khóa fact không
+    nằm trong tập đã thấy): nó vẫn qua Curator thành CONFIRM như cũ.
+    `canonical_key` đã mã cả template + activation + target +
+    condition; `scope` đi kèm vì cùng một luật ở phạm vi tenant và
+    global là hai candidate khác nhau.
 
     RETIRE/CONTRADICT lên fact học được ở vòng trước (`learned_keys`):
     fact đó chưa ghi DB nên không phát `FactClose` (không có id DB để
@@ -599,7 +605,6 @@ def _run_chunk(
     candidate_ids: list[str] = []
     fact_rows: list[FactRow] = []
     fact_closes: list[FactClose] = []
-    kept_insights: list[Insight] = []
     duplicates_dropped = 0
     retired_learned_keys: list[tuple[str, str]] = []
     for insight in reflector_result.insights:
@@ -608,7 +613,6 @@ def _run_chunk(
             duplicates_dropped += 1
             continue
         seen_insight_keys.add(insight_key)
-        kept_insights.append(insight)
         deltas = curate(insight, list(facts))
         events.append(
             role_call_event(
@@ -659,7 +663,7 @@ def _run_chunk(
             # CONFIRM: fact đã có sẵn — không thêm hàng, không đóng fact.
     return _ChunkResult(
         trajectories=tuple(trajectories),
-        insights=tuple(kept_insights),
+        insights=tuple(reflector_result.insights),
         decisions=tuple(decisions),
         candidate_ids=tuple(candidate_ids),
         fact_rows=tuple(fact_rows),

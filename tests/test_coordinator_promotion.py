@@ -237,7 +237,9 @@ def test_c_hai_chunk_cung_insight_chi_mot_candidate():
     )
     assert outcome.duplicates_dropped == 1
     assert len(outcome.decisions) == 1
-    assert len(outcome.insights) == 1
+    # insights giữ mọi đề xuất của Reflector (2 lô, mỗi lô 1 insight); chỉ
+    # candidate bị khử trùng.
+    assert len(outcome.insights) == 2
     assert len(outcome.fact_rows) == 1
 
 
