@@ -56,6 +56,10 @@ from praxon_core.learning.reflector import (
     DOCUMENT_ONE_RULE_NOTE,
     DOCUMENT_PROMPT_VERSION,
     DOCUMENT_RULES_NOTE,
+    TRACE_FEW_SHOT_EXAMPLES,
+    TRACE_PRECEDENCE_EXAMPLE,
+    TRACE_RESPONSE_EXAMPLE,
+    TRACE_TEMPLATE_DEFINITIONS,
     GroundedCallResult,
     Reflector,
     ReflectorBatchError,
@@ -65,6 +69,7 @@ from praxon_core.learning.reflector import (
     _one_rule_key,
     _term_in_text,
     _trace_batch_prompt,
+    _trace_response_prompt,
     reflector_from_settings,
 )
 from praxon_core.learning.rules import default_rule_table
@@ -331,8 +336,13 @@ def _reflect_evidence(
     rules: Sequence[dict[str, Any]],
     trajectories: Sequence[Trajectory],
 ) -> list[list[str]]:
-    """Chạy reflect với luật ghi sẵn, trả evidence từng insight theo thứ tự."""
-    model, _server = _model([_rules_text(*rules)])
+    """Chạy reflect với luật ghi sẵn, trả evidence từng insight theo thứ tự.
+
+    Text thứ hai là danh sách rỗng: luật ghi sẵn toàn `precedence` thì
+    lượt gọi riêng response (S5b) chạy và trả rỗng — evidence của lượt
+    chính không đổi, test bằng chứng không phải biết về lượt hai.
+    """
+    model, _server = _model([_rules_text(*rules), _rules_text()])
     reflector = Reflector(model)
     result = reflector.reflect(list(trajectories), [])
     return [insight.evidence_episode_ids for insight in result.insights]
@@ -961,13 +971,18 @@ def test_reflect_document_trich_dan_rong_loi_luoc_do():
         reflector.reflect_document("Artikel 2.5 De aanvraag wordt ingediend.", ())
 
 
-def test_trace_batch_prompt_khong_doi_khi_sua_prompt_tai_lieu():
-    """Hồi quy: prompt đường trace không đổi khi sửa prompt tài liệu."""
+def test_trace_batch_prompt_nguyen_van():
+    """Hồi quy: prompt đường trace đúng nguyên văn (S5a: định nghĩa + ví dụ hai mẫu).
+
+    Prompt tài liệu không đổi ở mảnh này — test prompt tài liệu v6 ở
+    trên giữ nguyên; test này chốt byte của prompt trace sau S5a để
+    mọi sửa prompt sau phải là thay đổi có chủ ý.
+    """
     prompt = _trace_batch_prompt([_trajectory("case-1", ["A", "B"])], [], max_rules=20)
     assert prompt == (
         "Đề xuất luật thứ tự Declare (response/precedence) từ các trace sau.\n"
         "Chỉ đề xuất luật có bằng chứng trong trace; trả JSON theo lược đồ.\n"
-        "Tối đa 20 luật.\n"
+        "Tối đa 20 luật.\n" + TRACE_TEMPLATE_DEFINITIONS + "\n" + TRACE_FEW_SHOT_EXAMPLES + "\n"
         "\n"
         "Trace (case_id: hoạt động theo thứ tự):\n"
         "- case-1: A -> B\n"
@@ -976,6 +991,179 @@ def test_trace_batch_prompt_khong_doi_khi_sua_prompt_tai_lieu():
         "Chưa có fact nào.\n"
         "/no_think"
     )
+    assert prompt.endswith("/no_think")
+
+
+# --- Prompt trace có định nghĩa + ví dụ hai mẫu (S5a, 02/12/2026) ---
+
+
+def test_trace_prompt_chua_dinh_nghia_hai_mau():
+    """Prompt trace định nghĩa cả hai mẫu theo ngữ nghĩa ràng buộc của từng mẫu."""
+    assert "response(A, B): mỗi lần A xuất hiện trong một case thì B xuất hiện" in (
+        TRACE_TEMPLATE_DEFINITIONS
+    )
+    assert "sau đó trong cùng case" in TRACE_TEMPLATE_DEFINITIONS
+    assert "precedence(A, B): B chỉ xuất hiện khi A đã xuất hiện trước đó" in (
+        TRACE_TEMPLATE_DEFINITIONS
+    )
+    prompt = _trace_batch_prompt([_trajectory("c1", ["A", "B"])], [], max_rules=20)
+    assert prompt.count(TRACE_TEMPLATE_DEFINITIONS) == 1
+
+
+def test_trace_prompt_chua_vi_du_hai_mau_dung_dinh_dang():
+    """Ví dụ mẫu trace: một response + một precedence, JSON đúng schema, từ vựng BPIC."""
+    parts = TRACE_FEW_SHOT_EXAMPLES.split("\n")
+    assert len(parts) == 3
+    assert parts[0].startswith("Ví dụ mẫu (chỉ để tham khảo cách trích, ")
+    assert "không dùng lại các luật này" in parts[0]
+    assert parts[1] == TRACE_RESPONSE_EXAMPLE
+    assert parts[2] == TRACE_PRECEDENCE_EXAMPLE
+    response = json.loads(parts[1])
+    precedence = json.loads(parts[2])
+    assert response["template"] == "response"
+    assert (response["activation"], response["target"]) == ("ontwerpbesluit", "ter inzage")
+    assert precedence["template"] == "precedence"
+    assert (precedence["activation"], precedence["target"]) == ("ter inzage", "beroep")
+    for example in (response, precedence):
+        assert set(example) == {"template", "activation", "target", "source"}
+    prompt = _trace_batch_prompt([_trajectory("c1", ["A", "B"])], [], max_rules=20)
+    assert prompt.count(TRACE_FEW_SHOT_EXAMPLES) == 1
+
+
+def test_trace_response_prompt_chi_hoi_response():
+    """Prompt lượt riêng: chỉ định nghĩa + ví dụ response, vẫn có trace/fact//no_think."""
+    prompt = _trace_response_prompt(
+        [_trajectory("c1", ["A", "B"], attributes={"case_type": "X"})],
+        [_fact("precedence(P, Q)")],
+        max_rules=7,
+    )
+    assert "Đề xuất luật thứ tự Declare mẫu response" in prompt
+    assert "response(A, B): mỗi lần A xuất hiện trong một case" in prompt
+    assert "precedence(A, B):" not in prompt
+    assert TRACE_RESPONSE_EXAMPLE in prompt
+    assert TRACE_PRECEDENCE_EXAMPLE not in prompt
+    assert "Tối đa 7 luật." in prompt
+    assert "c1" in prompt and "A -> B" in prompt and "case_type=X" in prompt
+    assert "precedence(P, Q)" in prompt
+    assert prompt.endswith("/no_think")
+
+
+# --- Lượt gọi riêng response khi lượt chính không có response (S5b) ---
+
+
+def test_reflect_luot_chinh_toan_precedence_thi_goi_luot_response():
+    """Lượt chính toàn precedence → lượt hai chạy với schema ép response, gộp + cộng token."""
+    precedence_text = _rules_text(_rule(template="precedence", activation="A", target="C"))
+    response_text = _rules_text(_rule(template="response", activation="A", target="B"))
+    model, server = _model(
+        [precedence_text, response_text], prompt_tokens=5, completion_tokens=7
+    )
+    reflector = Reflector(model)
+    result = reflector.reflect(
+        [
+            _trajectory(
+                "c1", ["A", "B", "C"], episode_ids=(UUID(int=1), UUID(int=2), UUID(int=3))
+            )
+        ],
+        [],
+    )
+    assert len(server.calls) == 2
+    assert [insight.canonical_key for insight in result.insights] == [
+        "precedence(A, C)",
+        "response(A, B)",
+    ]
+    assert (result.tokens_in, result.tokens_out) == (10, 14)
+    body = json.loads(server.calls[1].content.decode("utf-8"))
+    assert body["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "response",
+            "schema": trace_output_schema(max_rules=20, template="response"),
+        },
+    }
+    second_prompt = _prompt(server.calls[1])
+    assert "mẫu response" in second_prompt
+    assert "precedence(A, B):" not in second_prompt
+
+
+def test_reflect_luot_chinh_co_response_thi_khong_goi_luot_hai():
+    """Lượt chính đã có response → đúng một lần gọi, không tốn token thừa."""
+    mixed_text = _rules_text(
+        _rule(template="precedence", activation="A", target="C"),
+        _rule(template="response", activation="A", target="B"),
+    )
+    model, server = _model([mixed_text])
+    reflector = Reflector(model)
+    result = reflector.reflect([_trajectory("c1", ["A", "B", "C"])], [])
+    assert len(server.calls) == 1
+    assert [insight.canonical_key for insight in result.insights] == [
+        "precedence(A, C)",
+        "response(A, B)",
+    ]
+    assert (result.tokens_in, result.tokens_out) == (1, 1)
+
+
+def test_reflect_luot_response_tra_rong_thi_giu_luot_chinh():
+    """Lượt response trả rỗng: insight giữ nguyên lượt chính, token vẫn cộng cả hai lượt."""
+    precedence_text = _rules_text(_rule(template="precedence", activation="A", target="C"))
+    model, server = _model(
+        [precedence_text, _rules_text()], prompt_tokens=3, completion_tokens=2
+    )
+    reflector = Reflector(model)
+    result = reflector.reflect([_trajectory("c1", ["A", "C"])], [])
+    assert len(server.calls) == 2
+    assert [insight.canonical_key for insight in result.insights] == ["precedence(A, C)"]
+    assert (result.tokens_in, result.tokens_out) == (6, 4)
+
+
+def test_reflect_luot_response_sai_luoc_do_thi_ca_lo_that_bai():
+    """Lượt hai trả precedence (vi phạm schema ép) → cả lô thất bại, không nuốt lỗi."""
+    precedence_text = _rules_text(_rule(template="precedence", activation="A", target="C"))
+    model, server = _model([precedence_text, precedence_text])
+    reflector = Reflector(model)
+    with pytest.raises(ReflectorBatchError) as excinfo:
+        reflector.reflect([_trajectory("c1", ["A", "C"])], [])
+    assert isinstance(excinfo.value.__cause__, ModelCallError)
+    assert len(server.calls) >= 2
+
+
+def test_reflect_tran_ap_dung_tung_luot_khong_cat_gop():
+    """Trần từng lượt: lượt chính 2 precedence + lượt hai 2 response → 4 insight."""
+    precedence_text = _rules_text(
+        _rule(template="precedence", activation="A", target="C"),
+        _rule(template="precedence", activation="A", target="D"),
+    )
+    response_text = _rules_text(
+        _rule(template="response", activation="A", target="B"),
+        _rule(template="response", activation="A", target="E"),
+    )
+    model, server = _model([precedence_text, response_text])
+    reflector = Reflector(model, max_insights_per_batch=2)
+    result = reflector.reflect([_trajectory("c1", ["A", "B", "C", "D", "E"])], [])
+    assert len(server.calls) == 2
+    assert [insight.canonical_key for insight in result.insights] == [
+        "precedence(A, C)",
+        "precedence(A, D)",
+        "response(A, B)",
+        "response(A, E)",
+    ]
+
+
+def test_reflect_luot_response_theo_tung_lo():
+    """Điều kiện lượt hai tính theo từng lô: lô 1 thiếu response → gọi; lô 2 có → không."""
+    precedence_text = _rules_text(_rule(template="precedence", activation="A", target="C"))
+    response_text = _rules_text(_rule(template="response", activation="A", target="B"))
+    model, server = _model([precedence_text, response_text, response_text])
+    reflector = Reflector(model, batch_size=1)
+    result = reflector.reflect(
+        [_trajectory("c1", ["A", "C"]), _trajectory("c2", ["A", "B"])], []
+    )
+    assert len(server.calls) == 3
+    assert [insight.canonical_key for insight in result.insights] == [
+        "precedence(A, C)",
+        "response(A, B)",
+        "response(A, B)",
+    ]
 
 
 def test_reflect_gui_schema_tran_cung_theo_cau_hinh():
