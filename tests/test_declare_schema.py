@@ -461,6 +461,64 @@ def test_trace_schema_khong_sua_hang_chung():
     )
 
 
+# --- Schema ép một mẫu cho lượt gọi riêng response (S5b, 02/12/2026) ---
+
+
+def test_trace_schema_template_ep_enum_mot_mau():
+    """`template="response"`: enum trường template chỉ còn ["response"].
+
+    Luật response parse được, luật precedence bị chặn ở parse (schema
+    ép ở tầng giải mã lẫn kiểm ở host) — lượt gọi riêng response không
+    thể nhận precedence. `maxItems` vẫn áp dụng cùng lúc khi truyền.
+    """
+    from praxon_core.learning.declare_schema import trace_output_schema
+
+    schema = trace_output_schema(max_rules=3, template="response")
+    template_enum = schema["properties"]["rules"]["items"]["properties"]["template"]["enum"]
+    assert template_enum == ["response"]
+    assert schema["properties"]["rules"]["maxItems"] == 3
+    rules = parse_reflector_output(
+        json.dumps({"rules": [_rule(template="response", activation="A", target="B")]}),
+        schema=schema,
+    )
+    assert [rule.template for rule in rules] == ["response"]
+    with pytest.raises(ReflectorOutputError):
+        parse_reflector_output(
+            json.dumps({"rules": [_rule(template="precedence", activation="A", target="B")]}),
+            schema=schema,
+        )
+
+
+def test_trace_schema_template_mac_dinh_giu_nguyen_hai_mau():
+    """Không truyền `template` thì enum vẫn đủ hai mẫu — schema mặc định không đổi."""
+    from praxon_core.learning.declare_schema import trace_output_schema
+
+    for schema in (trace_output_schema(), trace_output_schema(max_rules=2)):
+        template_enum = schema["properties"]["rules"]["items"]["properties"]["template"]["enum"]
+        assert template_enum == ["response", "precedence"]
+    assert trace_output_schema() == DECLARE_OUTPUT_SCHEMA
+
+
+@pytest.mark.parametrize("template", ["succession", "init", "", "Response"])
+def test_trace_schema_template_ngoai_tang_1_thi_loi(template):
+    """Mẫu ngoài tầng 1 (kể cả sai hoa/thường) là lỗi lập trình, lộ ngay tại builder."""
+    from praxon_core.learning.declare_schema import trace_output_schema
+
+    with pytest.raises(ValueError, match="template phải thuộc tầng 1"):
+        trace_output_schema(template=template)
+
+
+def test_trace_schema_template_khong_sua_hang_chung():
+    """Ép mẫu chỉ sửa bản sao: hằng chung vẫn đủ hai mẫu sau khi dựng schema ép."""
+    from praxon_core.learning.declare_schema import trace_output_schema
+
+    trace_output_schema(template="response")
+    template_enum = DECLARE_OUTPUT_SCHEMA["properties"]["rules"]["items"]["properties"][
+        "template"
+    ]["enum"]
+    assert template_enum == ["response", "precedence"]
+
+
 def _grounded_combos() -> list[tuple[tuple[str, str, str], str]]:
     """Hai combo có căn cứ giả (một cặp, hai câu nguồn khác nhau)."""
     return [

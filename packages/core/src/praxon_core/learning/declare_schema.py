@@ -36,6 +36,9 @@ chính sách. Builder `trace_output_schema` nhận `max_rules` từ bên gọi
 `maxItems` vào bản sao — llama-server chuyển thành GBNF nên mô hình
 không thể liệt kê quá trần (lỗi 11.2 P1 01/12/2026: trần mềm trong
 prompt bị bỏ qua, liệt kê tới đầy context làm JSON bị cắt cụt).
+Builder còn nhận `template` (S5b, 02/12/2026): ép enum của trường
+`template` về đúng một mẫu tầng 1 cho lượt gọi riêng response của
+Reflector — không truyền thì schema mặc định không đổi từng byte.
 
 Mỗi luật phải kèm `source`: trích dẫn nguyên văn (một câu hoặc một phần
 câu) trong đoạn mà luật đó lấy từ đó, là lần thử 2 chống liệt kê từ vựng
@@ -181,7 +184,9 @@ def document_output_schema(
     }
 
 
-def trace_output_schema(*, max_rules: int | None = None) -> dict[str, Any]:
+def trace_output_schema(
+    *, max_rules: int | None = None, template: str | None = None
+) -> dict[str, Any]:
     """Trả schema đầu ra cho đường trace: luật theo `DECLARE_RULE_SCHEMA`.
 
     Giống `DECLARE_OUTPUT_SCHEMA` nhưng `max_rules` giới hạn số luật
@@ -193,12 +198,27 @@ def trace_output_schema(*, max_rules: int | None = None) -> dict[str, Any]:
     (bất biến 4), không phải hằng chính sách hard-code; không truyền
     thì không giới hạn, như hằng chung. Mỗi lần gọi dựng dict mới
     (bản sao sâu) — hằng `DECLARE_OUTPUT_SCHEMA` không bị đổi tại chỗ.
+
+    `template` (S5b, 02/12/2026): ép trường `template` của mọi luật về
+    đúng một mẫu tầng 1 (enum một phần tử) — lượt gọi riêng response
+    của Reflector dùng schema này để mô hình không thể trả precedence
+    ở tầng giải mã (lượt chạy 11.2: 6.820 insight toàn precedence,
+    response = 0). Không truyền `template` thì schema đúng như trước
+    từng byte (khóa đệm băm nội dung — schema mặc định không đổi).
+    Mẫu ngoài tầng 1 thì báo lỗi ngay tại đây (lỗi lập trình của bên
+    gọi, lộ ngay thay vì gửi schema vô nghĩa cho server).
     """
     if max_rules is not None and max_rules < 1:
         raise ValueError(f"max_rules phải >= 1 khi được đặt, nhận {max_rules}")
+    if template is not None and template not in TIER_1_TEMPLATES:
+        raise ValueError(
+            f"template phải thuộc tầng 1 {TIER_1_TEMPLATES} khi được đặt, nhận {template!r}"
+        )
     schema = copy.deepcopy(DECLARE_OUTPUT_SCHEMA)
     if max_rules is not None:
         schema["properties"]["rules"]["maxItems"] = max_rules
+    if template is not None:
+        schema["properties"]["rules"]["items"]["properties"]["template"]["enum"] = [template]
     return schema
 
 
