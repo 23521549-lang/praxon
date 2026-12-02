@@ -1,0 +1,112 @@
+[
+  {
+    "template": "precedence",
+    "activation": "01_BB_540",
+    "target": "01_BB_590"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_015",
+    "target": "01_BB_540"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_015",
+    "target": "01_BB_590"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_015",
+    "target": "01_BB_630"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_015",
+    "target": "01_HOOFD_440_1"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_015",
+    "target": "01_HOOFD_490_1"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_015",
+    "target": "01_HOOFD_490_4"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_015",
+    "target": "01_HOOFD_520"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_015",
+    "target": "06_VD_010"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_015",
+    "target": "08_AWB45_060"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_015",
+    "target": "10_UOV_010"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_015",
+    "target": "10_UOV_060"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_440_1",
+    "target": "01_BB_630"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_440_1",
+    "target": "10_UOV_060"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_490_1",
+    "target": "01_BB_540"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_490_1",
+    "target": "01_BB_590"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_490_1",
+    "target": "01_BB_630"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_490_1",
+    "target": "01_HOOFD_490_4"
+  },
+  {
+    "template": "precedence",
+    "activation": "01_HOOFD_490_1",
+    "target": "01_HOOFD_520"
+  },
+  {
+    "template": "response",
+    "activation": "01_HOOFD_015",
+    "target": "01_HOOFD_490_1"
+  },
+  {
+    "template": "response",
+    "activation": "05_EIND_010",
+    "target": "01_HOOFD_490_1"
+  },
+  {
+    "template": "response",
+    "activation": "10_UOV_010",
+    "target": "01_HOOFD_490_1"
+  }
+]

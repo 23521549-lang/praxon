@@ -73,7 +73,7 @@ Ba vai của ACE giữ nguyên; thêm Governor để quyết, Applier và Promot
 | Vai | Đầu vào | Đầu ra | Gọi mô hình |
 | --- | --- | --- | --- |
 | Generator | Một lô case từ `episode` của một tenant | `Trajectory`: trình tự hoạt động thật kèm thuộc tính case | Không, phát lại trace |
-| Reflector | Lô trajectory hoặc tài liệu quy trình của tenant, cùng fact hiện hành của tenant và của `global` | `Insight`: ràng buộc Declare đề xuất, kèm case làm bằng chứng | Có, một lần mỗi lô, giải mã có ràng buộc theo JSON schema Declare |
+| Reflector | Lô trajectory hoặc tài liệu quy trình của tenant, cùng fact hiện hành của tenant và của `global` | `Insight`: ràng buộc Declare đề xuất, kèm case làm bằng chứng | Có, tối đa hai lần mỗi lô (lượt chính; lượt riêng cho response với schema ép mẫu khi lượt chính không sinh luật response nào — gói 6S S5b, 02/12/2026), giải mã có ràng buộc theo JSON schema Declare |
 | Curator | Insight, fact hiện hành | `Delta`: `ADD`, `CONFIRM`, `CONTRADICT`, `RETIRE` — thành `Candidate` | Không ở lát cắt này |
 | Governor | Candidate, bảng luật, số đo trên `episode` | `Decision`: tự duyệt, cần người duyệt, từ chối, chờ thêm dữ liệu | Không, thuần luật |
 | Applier | Candidate đã duyệt cho một tenant | Ghi `fact` vào scope của tenant đó | Không |
