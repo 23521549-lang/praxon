@@ -605,8 +605,14 @@ def test_chay_tiep_dang_do_sau_cham_tran_khong_trung_id_candidate(
     assert counting.calls > 0
     candidate_ids = list(resumed["candidate_map"])
     assert len(candidate_ids) == len(set(candidate_ids))
-    expected_calls = max_reflector_calls(
-        n_trajectories=len(tenant.tenant_data.train_traces),
-        batch_size=settings.reflector_batch_size,
+    # Mô hình giả trả luật response ngay lượt chính nên lượt response
+    # riêng (S5b) không chạy: số lần gọi thật = số lô, bằng một nửa
+    # chặn trên của max_reflector_calls.
+    expected_calls = (
+        max_reflector_calls(
+            n_trajectories=len(tenant.tenant_data.train_traces),
+            batch_size=settings.reflector_batch_size,
+        )
+        // 2
     )
     assert resumed["tokens_in"] + resumed["tokens_out"] == expected_calls * 6

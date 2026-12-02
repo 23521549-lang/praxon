@@ -1030,7 +1030,7 @@ def run_resumed_session(
     checkpoint = read_latest_checkpoint(store, prefix)
     if checkpoint is None:
         raise ValueError(f"không đọc được checkpoint mới nhất dưới tiền tố {prefix}")
-    actual_key = checkpoint_key(prefix, len(checkpoint.cases_done))
+    actual_key = checkpoint_key(prefix, len(checkpoint.cases_done), checkpoint.round_index)
     expected_key = expected_checkpoint_key
     if expected_key is None:
         expected_key = os.environ.get(EXPECTED_KEY_ENV) or None

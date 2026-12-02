@@ -289,17 +289,25 @@ def test_measures_for_contradict_bao_xung_dot_truc_tiep() -> None:
 
 
 def test_tran_token_theo_cong_thuc_a4() -> None:
-    assert max_reflector_calls(n_trajectories=180, batch_size=10) == 18
-    assert max_reflector_calls(n_trajectories=181, batch_size=10) == 19
+    # Tối đa 2 lần gọi/lô (lượt response S5b): 180/10 = 18 lô → 36 lần gọi.
+    assert max_reflector_calls(n_trajectories=180, batch_size=10) == 36
+    assert max_reflector_calls(n_trajectories=181, batch_size=10) == 38
     assert max_reflector_calls(n_trajectories=0, batch_size=10) == 0
     assert (
         compute_ceiling(n_trajectories=180, batch_size=10, max_cost_per_call=2048)
-        == 18 * 2048 * 3 // 2
+        == 36 * 2048 * 3 // 2
     )
     assert (
         compute_ceiling(n_trajectories=180, batch_size=10, max_cost_per_call=100, factor=2.0)
-        == 18 * 100 * 2
+        == 36 * 100 * 2
     )
+    # Chuỗi nhiều vòng (S1): trần nhân theo số vòng.
+    assert (
+        compute_ceiling(n_trajectories=180, batch_size=10, max_cost_per_call=100, rounds=3)
+        == 36 * 3 * 100 * 3 // 2
+    )
+    with pytest.raises(ValueError):
+        compute_ceiling(n_trajectories=10, batch_size=10, max_cost_per_call=100, rounds=0)
     with pytest.raises(ValueError):
         max_reflector_calls(n_trajectories=10, batch_size=0)
     with pytest.raises(ValueError):
