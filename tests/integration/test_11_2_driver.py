@@ -22,6 +22,7 @@ from tools.kaggle.driver_11_2 import (
     compute_ceiling,
     load_manifest,
     make_role_connect,
+    max_reflector_calls,
     run_model_round,
 )
 from tools.kaggle.report_11_2 import (
@@ -30,7 +31,7 @@ from tools.kaggle.report_11_2 import (
     recompute_metrics,
 )
 
-from praxon_core.adapters.language_model import CompletionResult
+from praxon_core.adapters.language_model import CompletionResult, LanguageModel
 from praxon_core.adapters.local_store import LocalCheckpointStore
 from praxon_core.declare.miner import discover
 from praxon_core.eval.experiments import TenantData
@@ -106,6 +107,67 @@ class _FakeModel:
         )
 
 
+class _SameRuleModel:
+    """Model giả luôn trả cùng một luật đã qua ngưỡng duyệt (step_01->step_02).
+
+    Mọi lô đều sinh insight cùng canonical_key nên vòng học tạo nhiều
+    fact_rows trùng khóa — đường đóng trùng khóa BĐ5 khi ghi DB phải
+    chạy thật (m1 BPIC 01/12: 120 cặp trùng trong 1.244 fact_rows).
+    """
+
+    def complete(
+        self,
+        prompt: str,
+        *,
+        json_schema: Mapping[str, Any] | None = None,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        max_tokens: int | None = None,
+    ) -> CompletionResult:
+        return CompletionResult(
+            text=json.dumps(
+                {
+                    "rules": [
+                        {
+                            "template": "response",
+                            "activation": "step_01",
+                            "target": "step_02",
+                            "source": "De aanvraag wordt ingediend.",
+                        }
+                    ]
+                }
+            ),
+            prompt_tokens=2,
+            completion_tokens=4,
+        )
+
+
+class _CountingModel:
+    """Model giả đếm số lần gọi (kiểm chứng chạy tiếp không gọi lại mô hình)."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self._inner = _SameRuleModel()
+
+    def complete(
+        self,
+        prompt: str,
+        *,
+        json_schema: Mapping[str, Any] | None = None,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        max_tokens: int | None = None,
+    ) -> CompletionResult:
+        self.calls += 1
+        return self._inner.complete(
+            prompt,
+            json_schema=json_schema,
+            temperature=temperature,
+            seed=seed,
+            max_tokens=max_tokens,
+        )
+
+
 def _acme_round_data(*, n_cases: int = 60) -> TenantRoundData:
     """TenantRoundData cho `acme` (vai DB đã provision): thứ tự gốc, seed 42."""
     params = GeneratorParams(seed=SEED, n_cases=n_cases, order=BASE_ORDER)
@@ -155,10 +217,12 @@ def _run_round(
     settings: Settings,
     ceiling: int,
     tmp_path: Path,
+    model: LanguageModel | None = None,
+    carried_wall_time: float = 0.0,
 ) -> dict[str, Any]:
     store = LocalCheckpointStore(tmp_path / "ckp")
     reflector = Reflector(
-        _FakeModel(),
+        model if model is not None else _FakeModel(),
         batch_size=settings.reflector_batch_size,
         seed=SEED,
     )
@@ -180,6 +244,7 @@ def _run_round(
         store=store,
         connect=connect,
         n_draws=50,
+        carried_wall_time=carried_wall_time,
     )
 
 
@@ -295,3 +360,146 @@ def test_bao_cao_that_bai_khi_ban_do_bi_gia_mao(tmp_path: Path, pg: None) -> Non
     )
     round_data = {f"{SYNTHETIC_SOURCE}:acme": tenant}
     assert recompute_metrics(entries=tampered_metrics, round_data=round_data)
+
+
+def test_fact_trung_khoa_trong_cung_vong_dong_bang_thoi_diem_ghi(
+    tmp_path: Path, pg: None
+) -> None:
+    """Fact trùng khóa trong cùng vòng: đóng cũ bằng thời điểm ghi, không lỗi range.
+
+    Tái hiện sự cố m1 BPIC 01/12/2026: `retired_at` lấy lúc bắt đầu vòng
+    học đóng fact vừa insert trong cùng giao dịch ghi (cận dưới
+    `known_during` là lúc ghi) nên Postgres ném "range lower bound must
+    be less than or equal to range upper bound", giao dịch fact rollback
+    và driver thoát trước khi ghi manifest. Model giả trả cùng một luật
+    ở mọi lô + checkpoint mỗi 20 case nên vòng sinh nhiều fact_rows
+    trùng khóa qua nhiều lô.
+    """
+    tenant = _acme_round_data()
+    settings = _settings(checkpoint_every_n_cases=20)
+    ceiling = compute_ceiling(
+        n_trajectories=len(tenant.tenant_data.train_traces),
+        batch_size=settings.reflector_batch_size,
+        max_cost_per_call=2048,
+    )
+    entry = _run_round(
+        tenant=tenant,
+        settings=settings,
+        ceiling=ceiling,
+        tmp_path=tmp_path,
+        model=_SameRuleModel(),
+    )
+    assert entry["status"] == "succeeded"
+    candidate_ids = set(entry["candidate_map"].values())
+    assert len(candidate_ids) >= 2, "cần ít nhất 2 candidate trùng khóa để va chạm"
+    with as_role("acme__reader") as conn:
+        rows = conn.execute(
+            "SELECT status, candidate_id, isempty(known_during), "
+            "lower(known_during), upper(known_during) "
+            "FROM fact WHERE tenant_id = 'acme' "
+            "AND canonical_key = 'response(step_01, step_02)'"
+        ).fetchall()
+    round_rows = [row for row in rows if row[1] is not None and str(row[1]) in candidate_ids]
+    active = [row for row in round_rows if row[0] == "trial"]
+    retired = [row for row in round_rows if row[0] == "retired"]
+    assert len(active) == 1, "đúng một fact trùng khóa còn hiệu lực (mới nhất thắng)"
+    assert retired, "fact trùng khóa cũ phải bị đóng trong cùng giao dịch ghi"
+    active_lower = active[0][3]
+    for _status, _candidate_id, is_empty, lower, upper in retired:
+        # Fact bị thay thế trong cùng lần ghi nguyên tử có khoảng rỗng;
+        # fact từ giao dịch trước đóng đúng lúc fact mới bắt đầu tin.
+        # Cả hai đều không chồng lấn fact còn hiệu lực (BĐ5).
+        assert is_empty or (upper is not None and upper <= active_lower)
+        assert lower is None or lower <= active_lower
+
+
+def test_chay_tiep_tu_checkpoint_hoan_thanh_khong_goi_mo_hinh(tmp_path: Path, pg: None) -> None:
+    """Vòng đã xong mọi case trong checkpoint: chạy tiếp phát lại 0 lô.
+
+    Khôi phục sự cố m1 01/12/2026: vòng học xong 719/719 case và ghi
+    checkpoint cuối nhưng driver chết khi ghi fact. Chạy tiếp từ
+    checkpoint phải cho outcome trùng tuyệt đối (token, chỉ số) mà
+    không gọi mô hình lần nào, cộng wall_time của lượt trước, và ghi
+    rõ việc chạy tiếp trong note.
+    """
+    tenant = _acme_round_data()
+    settings = _settings(checkpoint_every_n_cases=20)
+    ceiling = compute_ceiling(
+        n_trajectories=len(tenant.tenant_data.train_traces),
+        batch_size=settings.reflector_batch_size,
+        max_cost_per_call=2048,
+    )
+    first = _run_round(
+        tenant=tenant,
+        settings=settings,
+        ceiling=ceiling,
+        tmp_path=tmp_path,
+        model=_SameRuleModel(),
+    )
+    assert first["status"] == "succeeded"
+    counting = _CountingModel()
+    second = _run_round(
+        tenant=tenant,
+        settings=settings,
+        ceiling=ceiling,
+        tmp_path=tmp_path,
+        model=counting,
+        carried_wall_time=100.0,
+    )
+    assert counting.calls == 0
+    assert second["status"] == "succeeded"
+    assert second["run_id"] != first["run_id"]
+    assert second["tokens_in"] == first["tokens_in"]
+    assert second["tokens_out"] == first["tokens_out"]
+    assert second["metrics"] == first["metrics"]
+    assert second["candidate_map"].keys() == first["candidate_map"].keys()
+    assert second["wall_time"] >= 100.0
+    assert "chạy tiếp từ checkpoint" in second["note"]
+    assert "100.0s" in second["note"]
+    with as_role("acme__reader") as conn:
+        active = conn.execute(
+            "SELECT count(*) FROM fact WHERE tenant_id = 'acme' "
+            "AND canonical_key = 'response(step_01, step_02)' AND status = 'trial'"
+        ).fetchone()
+    assert active is not None and active[0] == 1
+
+
+def test_chay_tiep_dang_do_sau_cham_tran_khong_trung_id_candidate(
+    tmp_path: Path, pg: None
+) -> None:
+    """Chạy tiếp từ checkpoint dở dang: id candidate logic nối tiếp, không trùng.
+
+    Bộ đếm candidate-{n} phải bắt đầu từ số candidate đã quyết trong
+    checkpoint; đếm lại từ 0 sẽ sinh id trùng và candidate_map khi ghi
+    DB trỏ fact vào sai hàng candidate.
+    """
+    tenant = _acme_round_data()
+    settings = _settings(
+        checkpoint_every_n_cases=20,
+        token_budget_reserve_per_call=10,
+    )
+    partial = _run_round(
+        tenant=tenant,
+        settings=settings,
+        ceiling=25,
+        tmp_path=tmp_path,
+        model=_SameRuleModel(),
+    )
+    assert partial["status"] == "budget_exceeded"
+    counting = _CountingModel()
+    resumed = _run_round(
+        tenant=tenant,
+        settings=settings,
+        ceiling=100_000,
+        tmp_path=tmp_path,
+        model=counting,
+    )
+    assert resumed["status"] == "succeeded"
+    assert counting.calls > 0
+    candidate_ids = list(resumed["candidate_map"])
+    assert len(candidate_ids) == len(set(candidate_ids))
+    expected_calls = max_reflector_calls(
+        n_trajectories=len(tenant.tenant_data.train_traces),
+        batch_size=settings.reflector_batch_size,
+    )
+    assert resumed["tokens_in"] + resumed["tokens_out"] == expected_calls * 6
