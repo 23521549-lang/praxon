@@ -7,8 +7,14 @@ thì cần người duyệt. Trả Decision kèm bản sao candidate đã ghi `r
 
 from __future__ import annotations
 
-from typing import cast
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
 
+from praxon_core.declare.index import Trace
+from praxon_core.declare.miner import Rule
+from praxon_core.learning.beta import Prior, posterior_prob_ge, prior_prob_ge
+from praxon_core.learning.calibration import FLAT_PRIOR_CONFIDENCE, count_rule_evidence
 from praxon_core.learning.candidate import (
     Candidate,
     Decision,
@@ -25,6 +31,9 @@ from praxon_core.learning.rules import (
     NotCondition,
     RuleTable,
 )
+
+if TYPE_CHECKING:
+    from praxon_core.learning.generator import Trajectory
 
 _MeasureValue = bool | float | int | str | None
 _ConditionValue = bool | float | int | str | list[bool | float | int | str]
@@ -122,3 +131,196 @@ def decide(candidate: Candidate, table: RuleTable, measures: Measures) -> Govern
     )
     updated = candidate.model_copy(update={"rule_id": None, "metrics_at_decision": metrics})
     return GovernorResult(decision=decision, candidate=updated)
+
+
+@dataclass(frozen=True)
+class TrialFact:
+    """Một fact đang trial đem xét nâng cấp: danh tính + ràng buộc Declare.
+
+    `scope` + `canonical_key` là khóa phân biệt fact (cùng khóa ở hai
+    phạm vi là hai fact khác nhau). `activation`/`target` có thể None ở
+    hàng fact thiếu dữ liệu — cổng nâng cấp không nâng fact như vậy.
+    `condition` là điều kiện thuộc tính dạng chuỗi (`attr = value` /
+    `attr != value`) hoặc None.
+    """
+
+    scope: str
+    canonical_key: str
+    template: str
+    activation: str | None
+    target: str | None
+    condition: str | None = None
+
+
+@dataclass(frozen=True)
+class PromotionMeasure:
+    """Số đo cổng nâng cấp của một khóa fact trial.
+
+    `tail_*` là bằng chứng trên đuôi thời gian của phần học (validation
+    theo thời gian); `successes`/`trials` là bằng chứng trên toàn phần
+    học; `posterior_probability` là P(X ≥ confidence_threshold) của hậu
+    nghiệm Beta trên bằng chứng toàn phần. `promoted` là verdict của
+    cổng cho khóa này.
+    """
+
+    scope: str
+    canonical_key: str
+    tail_successes: int
+    tail_trials: int
+    tail_confidence: float
+    successes: int
+    trials: int
+    posterior_probability: float
+    promoted: bool
+
+
+@dataclass(frozen=True)
+class PromotionResult:
+    """Kết quả cổng nâng cấp: khóa được nâng + số đo từng khóa đã xét.
+
+    `promoted_keys` là các khóa `(scope, canonical_key)` qua cổng, theo
+    thứ tự khóa xuất hiện lần đầu trong đầu vào; `measures` có một mục
+    cho mỗi khóa phân biệt đã xét (kể cả khóa không qua cổng) để bên gọi
+    ghi event/test truy vết được vì sao từng khóa lên hay không lên.
+    """
+
+    promoted_keys: tuple[tuple[str, str], ...]
+    measures: tuple[PromotionMeasure, ...]
+
+
+_PROMOTABLE_TEMPLATES: frozenset[str] = frozenset({"response", "precedence"})
+"""Mẫu Declare cổng nâng cấp xét: hai mẫu tầng 1.
+
+Mẫu phủ định (`not_response`/`not_precedence`) không được nâng: tầng đo
+(`eval.metrics`) chỉ kiểm vi phạm cho hai mẫu tầng 1, fact phủ định lên
+`active` sẽ làm phép đo vỡ — chúng ở lại `trial` cho tới khi tầng đo
+hỗ trợ mẫu phủ định.
+"""
+
+
+def _condition_matches(condition: str | None, attributes: dict[str, object]) -> bool:
+    """Điều kiện thuộc tính có khớp thuộc tính case không.
+
+    Không điều kiện thì luôn khớp. Điều kiện dạng `attr = value` /
+    `attr != value` (dạng `Condition.render` sinh ra): thuộc tính vắng
+    mặt hoặc điều kiện không parse được thì không khớp (thận trọng:
+    không có bằng chứng thuộc tính thì không đếm case đó).
+    """
+    if condition is None:
+        return True
+    for operator in ("!=", "="):
+        marker = f" {operator} "
+        if marker in condition:
+            attribute, _, value = condition.partition(marker)
+            actual = attributes.get(attribute.strip())
+            if actual is None:
+                return False
+            matched = str(actual) == value.strip()
+            return matched if operator == "=" else not matched
+    return False
+
+
+def _promotion_evidence(fact: TrialFact, trajectories: Sequence[Trajectory]) -> tuple[int, int]:
+    """(thành công, lần thử) của một fact trial trên các trajectory đã cho.
+
+    Đếm bằng `count_rule_evidence` (đúng quy ước đếm của miner). Fact có
+    điều kiện thuộc tính thì chỉ đếm case khớp điều kiện. Mẫu ngoài tầng
+    1 hoặc thiếu hai hoạt động thì không có bằng chứng (0, 0).
+    """
+    if fact.template not in _PROMOTABLE_TEMPLATES:
+        return 0, 0
+    if fact.activation is None or fact.target is None:
+        return 0, 0
+    traces = [
+        Trace(events=trajectory.activities)
+        for trajectory in trajectories
+        if _condition_matches(fact.condition, trajectory.attributes)
+    ]
+    rule = Rule(
+        template=fact.template,
+        first=fact.activation,
+        second=fact.target,
+        support=0.0,
+        confidence=0.0,
+    )
+    evidence = count_rule_evidence(rule, traces)
+    return evidence.successes, evidence.trials
+
+
+def evaluate_promotions(
+    trial_facts: Sequence[TrialFact],
+    trajectories: Sequence[Trajectory],
+    table: RuleTable,
+) -> PromotionResult:
+    """Cổng nâng cấp trial → active (gói 6S S1+S2, 02/12/2026).
+
+    Hàm thuần: nhận fact trial + trajectory phần học theo thứ tự case,
+    trả khóa được nâng kèm số đo từng khóa. Fact trùng `(scope,
+    canonical_key)` thì giữ dòng cuối (như `measured_fact_set` của
+    driver). Đuôi thời gian là `promote_tail_fraction` cuối của dãy
+    trajectory. Một khóa được nâng khi đồng thời:
+
+    - bằng chứng đuôi có ít nhất `promote_tail_min_trials` lần thử và
+      tỉ lệ thành công ở đuôi ≥ `promote_tail_min_confidence`
+      (validation theo thời gian — luật mạnh ở đầu phần học nhưng yếu
+      ở đuôi thì không lên);
+    - hậu nghiệm Beta trên bằng chứng toàn phần học đạt
+      P(X ≥ confidence_threshold) ≥ `promote_probability`, với tiên
+      nghiệm trung tính (độ tin 0,5, độ mạnh mặc định của chính sách —
+      cùng cách `build_measures_for` của driver đếm `beta_prob`).
+    """
+    policy = table.policy
+    distinct: dict[tuple[str, str], TrialFact] = {}
+    for fact in trial_facts:
+        distinct[(fact.scope, fact.canonical_key)] = fact
+    tail_start = int(len(trajectories) * (1.0 - policy.promote_tail_fraction))
+    tail = trajectories[tail_start:]
+    measures: list[PromotionMeasure] = []
+    promoted_keys: list[tuple[str, str]] = []
+    for (scope, canonical_key), fact in distinct.items():
+        tail_successes, tail_trials = _promotion_evidence(fact, tail)
+        successes, trials = _promotion_evidence(fact, trajectories)
+        tail_confidence = tail_successes / tail_trials if tail_trials else 0.0
+        prior = Prior(
+            canonical_key=canonical_key,
+            confidence=FLAT_PRIOR_CONFIDENCE,
+            strength=None,
+        )
+        if trials:
+            posterior = posterior_prob_ge(
+                prior,
+                successes,
+                trials,
+                policy.confidence_threshold,
+                strength_default=policy.prior_strength_default,
+            )
+        else:
+            posterior = prior_prob_ge(
+                prior,
+                policy.confidence_threshold,
+                strength_default=policy.prior_strength_default,
+            )
+        promoted = (
+            tail_trials >= policy.promote_tail_min_trials
+            and tail_confidence >= policy.promote_tail_min_confidence
+            and posterior >= policy.promote_probability
+        )
+        measures.append(
+            PromotionMeasure(
+                scope=scope,
+                canonical_key=canonical_key,
+                tail_successes=tail_successes,
+                tail_trials=tail_trials,
+                tail_confidence=tail_confidence,
+                successes=successes,
+                trials=trials,
+                posterior_probability=posterior,
+                promoted=promoted,
+            )
+        )
+        if promoted:
+            promoted_keys.append((scope, canonical_key))
+    return PromotionResult(
+        promoted_keys=tuple(promoted_keys),
+        measures=tuple(measures),
+    )
