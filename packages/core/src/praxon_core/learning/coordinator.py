@@ -74,7 +74,7 @@ from praxon_core.learning.event_log import (
 from praxon_core.learning.generator import EpisodeRow, Trajectory, replay
 from praxon_core.learning.governor import TrialFact, decide, evaluate_promotions
 from praxon_core.learning.measures import Measures
-from praxon_core.learning.payload import FactPayload
+from praxon_core.learning.payload import FactPayload, statement_for
 from praxon_core.learning.rules import RuleTable
 from praxon_core.repositories.events import EventRow
 from praxon_core.repositories.facts import FactClose, FactRow
@@ -454,12 +454,14 @@ class _BudgetExceededError(Exception):
 def _budget_calls(trajectory_count: int, batch_size: int) -> int:
     """Số lần gọi mô hình tối đa cho chừng này trajectory.
 
-    Reflector gọi đúng một lần mỗi lô `batch_size` trajectory (E5) nên
-    đây là chặn trên đúng của số lần gọi trong lô; lô rỗng thì 0 lần gọi.
+    Reflector gọi tối đa hai lần mỗi lô `batch_size` trajectory: lần
+    chính và lượt riêng cho response khi lần chính không sinh luật
+    response nào (gói 6S S5b, 02/12/2026) — nên chặn trên đúng là
+    hai lần số lô; lô rỗng thì 0 lần gọi.
     """
     if trajectory_count <= 0:
         return 0
-    return math.ceil(trajectory_count / batch_size)
+    return 2 * math.ceil(trajectory_count / batch_size)
 
 
 def _check_token_budget(
@@ -985,6 +987,13 @@ def _run_learning_chain(
         chỗ trong `fact_rows` tích lũy và khóa vào `promoted_keys`. Ghi
         một event governor `promote_trial_facts` mang số đo từng khóa
         (hash) + lý do tóm tắt, kể cả khi không khóa nào qua cổng.
+
+        Fact đầu vào còn `trial` (vd luật tài liệu Wabo của điều kiện
+        Tài liệu) cũng qua cùng cổng: khóa chưa có hàng học được mà qua
+        cổng thì thêm một hàng `active` vào `fact_rows` (candidate_id
+        None — hàng seed như fact đầu vào) để tập đo và vòng sau thấy
+        fact đã nâng. Không có bước này, luật tài liệu ở `trial` sẽ vô
+        hình với phép đo chỉ tính fact `active`.
         """
         last_index: dict[tuple[str, str], int] = {}
         for index, row in enumerate(fact_rows):
@@ -1001,10 +1010,52 @@ def _run_learning_chain(
             for index in last_index.values()
             if fact_rows[index].status == FactStatus.TRIAL.value
         ]
+        input_trial: dict[tuple[str, str], FactRead] = {}
+        for fact in current_facts:
+            key = (fact.scope, fact.canonical_key)
+            if fact.status is FactStatus.TRIAL and key not in last_index:
+                input_trial[key] = fact
+                trial_facts.append(
+                    TrialFact(
+                        scope=fact.scope,
+                        canonical_key=fact.canonical_key,
+                        template=fact.template,
+                        activation=fact.activation,
+                        target=fact.target,
+                        condition=fact.condition,
+                    )
+                )
         result = evaluate_promotions(trial_facts, round_trajectories, round.rule_table)
+        measures_by_key = {(m.scope, m.canonical_key): m for m in result.measures}
         for key in result.promoted_keys:
-            index = last_index[key]
-            fact_rows[index] = replace(fact_rows[index], status=FactStatus.ACTIVE.value)
+            if key in last_index:
+                index = last_index[key]
+                fact_rows[index] = replace(fact_rows[index], status=FactStatus.ACTIVE.value)
+            else:
+                fact = input_trial[key]
+                measure = measures_by_key[key]
+                fact_rows.append(
+                    FactRow(
+                        tenant_id=("global" if fact.scope == "global" else round.tenant_id),
+                        scope=fact.scope,
+                        canonical_key=fact.canonical_key,
+                        template=fact.template,
+                        statement=statement_for(
+                            fact.template, fact.activation, fact.target, fact.condition
+                        ),
+                        status=FactStatus.ACTIVE.value,
+                        support=measure.successes,
+                        confidence=(
+                            measure.successes / measure.trials if measure.trials > 0 else 0.0
+                        ),
+                        valid_start=round.valid_start,
+                        valid_end=None,
+                        activation=fact.activation,
+                        target=fact.target,
+                        condition=fact.condition,
+                    )
+                )
+                last_index[key] = len(fact_rows) - 1
             if key not in promoted_keys:
                 promoted_keys.append(key)
         events.append(

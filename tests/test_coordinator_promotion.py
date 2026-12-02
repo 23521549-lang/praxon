@@ -202,6 +202,43 @@ def test_a_nang_cap_lam_chi_so_doi_khac_duong_co_so():
     assert compute_metrics(_eval_facts(old), reference, traces, "acme") == baseline
 
 
+def test_f_fact_dau_vao_trial_duoc_nang_qua_cong():
+    # Luật tài liệu vào vòng ở trạng thái trial (điều kiện Tài liệu):
+    # cổng nâng cấp phải xét cả fact đầu vào, không chỉ fact học được —
+    # không thì luật tài liệu vô hình với phép đo chỉ tính fact active.
+    document_fact = FactRead(
+        id="global:response(A, B)",
+        scope="global",
+        canonical_key="response(A, B)",
+        template="response",
+        activation="A",
+        target="B",
+        status=FactStatus.TRIAL,
+    )
+
+    def reflect(
+        trajectories: Sequence[Trajectory], facts: Sequence[FactRead]
+    ) -> ReflectorResult:
+        return ReflectorResult(insights=())
+
+    outcome = run_learning_rounds(
+        _round(_strong_cases(), facts=(document_fact,)),
+        rounds=1,
+        reflect=reflect,
+        measures_for=lambda candidate, delta: _measures(),
+        candidate_id_for=_candidate_ids(),
+    )
+    assert outcome.promoted_keys == (("global", "response(A, B)"),)
+    assert len(outcome.fact_rows) == 1
+    row = outcome.fact_rows[0]
+    assert row.status == "active"
+    assert row.tenant_id == "global"
+    assert row.candidate_id is None
+    reference = {"response(A, B)"}
+    traces = [Trace(events=("A", "B"))] * 10
+    assert compute_metrics(_eval_facts(outcome), reference, traces, "acme").recall == 1.0
+
+
 def test_b_manh_o_dau_yeu_o_duoi_khong_duoc_nang():
     cases = [("A", "B")] * 45 + [("A", "C")] * 5
 
@@ -447,7 +484,7 @@ def test_tran_token_ap_cho_toan_chuoi(tmp_path):
                 _strong_cases(),
                 checkpoint_every_n_cases=25,
                 checkpoint_store=store,
-                token_budget_total=250,
+                token_budget_total=350,
                 token_budget_reserve_per_call=100,
                 reflector_batch_size=25,
             ),

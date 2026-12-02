@@ -211,13 +211,14 @@ def test_cat_giua_chung_vi_tran_roi_resume_ket_qua_khong_doi(tmp_path: Path, pg:
     shared_ids = _candidate_ids()
     seen: list[str] = []
 
-    # Lần 1: trần 20 chỉ đủ 2 lô — chạm trần ở lô 3 (4 case đã xong).
+    # Lần 1: trần 26 chỉ đủ 2 lô (dự trữ một lô = 2 lần gọi S5b x 10
+    # = 20; lô 3: 12 + 20 > 26) — chạm trần ở lô 3 (4 case đã xong).
     with pytest.raises(BudgetExceededError) as exc_info:
         run_learning_round(
             _round_cases(
                 checkpoint_every_n_cases=2,
                 checkpoint_store=store,
-                token_budget_total=20,
+                token_budget_total=26,
                 token_budget_reserve_per_call=10,
                 config_hash_no_budget=NO_BUDGET_HASH,
             ),
@@ -283,13 +284,13 @@ def test_resume_voi_tran_cu_khong_goi_mo_hinh(tmp_path: Path, pg: None) -> None:
     shared_ids = _candidate_ids()
     seen: list[str] = []
 
-    # Lần 1: chạm trần ở lô 3 như trên (trần 20, 4 case đã xong).
+    # Lần 1: chạm trần ở lô 3 như trên (trần 26, 4 case đã xong).
     with pytest.raises(BudgetExceededError):
         run_learning_round(
             _round_cases(
                 checkpoint_every_n_cases=2,
                 checkpoint_store=store,
-                token_budget_total=20,
+                token_budget_total=26,
                 token_budget_reserve_per_call=10,
                 config_hash_no_budget=NO_BUDGET_HASH,
             ),
@@ -310,7 +311,7 @@ def test_resume_voi_tran_cu_khong_goi_mo_hinh(tmp_path: Path, pg: None) -> None:
                 checkpoint_every_n_cases=2,
                 checkpoint_store=store,
                 resume_from=latest,
-                token_budget_total=20,
+                token_budget_total=26,
                 token_budget_reserve_per_call=10,
                 config_hash_no_budget=NO_BUDGET_HASH,
             ),
