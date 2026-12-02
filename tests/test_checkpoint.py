@@ -450,3 +450,57 @@ def test_write_read_round_trip_giu_nguyen_tran_token():
     assert read.token_budget_total == 100
     assert read.token_budget_reserve_per_call == 2048
     assert read.config_hash_no_budget == "n" * 64
+
+
+# --- Chuỗi nhiều vòng: round_index + khóa theo vòng (gói 6S S1) ---
+
+
+def test_checkpoint_cu_thieu_truong_vong_van_doc_duoc():
+    store = MemoryStore()
+    document = json.loads(_sample_checkpoint().model_dump_json())
+    for field in (
+        "round_index",
+        "promoted_keys",
+        "duplicates_dropped",
+        "seen_insight_keys",
+        "round_facts",
+        "learned_keys",
+    ):
+        document.pop(field, None)
+    store.put("prefix/000002.json", json.dumps(document).encode("utf-8"))
+    checkpoint = read_checkpoint(store, "prefix/000002.json")
+    assert checkpoint.round_index == 0
+    assert checkpoint.promoted_keys == ()
+    assert checkpoint.duplicates_dropped == 0
+    assert checkpoint.seen_insight_keys == ()
+    assert checkpoint.round_facts == ()
+    assert checkpoint.learned_keys == ()
+
+
+def test_khoa_checkpoint_theo_vong():
+    assert checkpoint_key("p", 7) == "p/000007.json"
+    assert checkpoint_key("p", 7, 0) == "p/000007.json"
+    assert checkpoint_key("p", 7, 1) == "p/r01-000007.json"
+    assert checkpoint_key("p", 0, 2) == "p/r02-000000.json"
+
+
+def test_checkpoint_moi_nhat_uu_tien_vong_sau_it_case_hon():
+    store = MemoryStore()
+    prefix = checkpoint_prefix(
+        tenant_id="acme", seed=42, config_hash=CONFIG_HASH, data_hash=DATA_HASH
+    )
+    round0 = _sample_checkpoint(cases_done=tuple(f"c{i}" for i in range(10)))
+    write_checkpoint(store, round0, prefix)
+    round1 = _sample_checkpoint(cases_done=("c0", "c1")).model_copy(update={"round_index": 1})
+    key1 = write_checkpoint(store, round1, prefix)
+    assert key1 == f"{prefix}/r01-000002.json"
+    latest = read_latest_checkpoint(store, prefix)
+    assert latest is not None
+    assert latest.round_index == 1
+    assert latest.cases_done == ("c0", "c1")
+
+
+def test_checkpoint_vong_am_bi_tu_choi():
+    document = {**json.loads(_sample_checkpoint().model_dump_json()), "round_index": -1}
+    with pytest.raises(ValidationError):
+        Checkpoint.model_validate(document)

@@ -177,8 +177,11 @@ class Rule(BaseModel):
 class Policy(BaseModel):
     """Tham số chính sách của Governor (spec: nằm trong tệp cấu hình).
 
-    Không có giá trị mặc định ở đây: tệp cấu hình phải khai đủ, để con số
-    chỉ tồn tại ở một chỗ duy nhất là tệp đó.
+    Năm tham số gốc không có giá trị mặc định ở đây: tệp cấu hình phải
+    khai đủ, để con số chỉ tồn tại ở một chỗ duy nhất là tệp đó. Ba tham
+    số cổng nâng cấp theo đuôi thời gian (gói 6S, 02/12/2026) có mặc
+    định để tệp TOML viết trước gói này vẫn nạp được; bảng mặc định khai
+    tường minh cả ba.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -188,6 +191,9 @@ class Policy(BaseModel):
     retire_probability: float = Field(gt=0.0, lt=1.0)
     prior_strength_default: float = Field(gt=0.0)
     min_matching_cases: int = Field(ge=0)
+    promote_tail_fraction: float = Field(default=0.2, gt=0.0, le=1.0)
+    promote_tail_min_trials: int = Field(default=5, ge=1)
+    promote_tail_min_confidence: float = Field(default=0.9, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def _check_order(self) -> Policy:

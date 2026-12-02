@@ -28,6 +28,7 @@ phần tài liệu rỗng và ghi rõ (cùng luật trung thực như 10.2).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import math
@@ -126,6 +127,7 @@ from praxon_core.learning.coordinator import (
     compute_config_hash_without_budget,
     merge_data_hash,
     run_learning_round,
+    run_learning_rounds,
 )
 from praxon_core.learning.curator import (
     Delta,
@@ -619,12 +621,16 @@ def make_candidate_id_for(start: int = 0) -> Callable[[], str]:
 
 
 def max_reflector_calls(*, n_trajectories: int, batch_size: int) -> int:
-    """Số lần gọi Reflector tối đa của một vòng (công thức 10.4)."""
+    """Số lần gọi Reflector tối đa của một vòng (công thức 10.4).
+
+    Tối đa hai lần mỗi lô: lần chính và lượt riêng cho response khi
+    lần chính không sinh luật response nào (gói 6S S5b, 02/12/2026).
+    """
     if batch_size < 1:
         raise ValueError(f"reflector_batch_size phải >= 1, nhận {batch_size}")
     if n_trajectories < 0:
         raise ValueError(f"số trajectory phải >= 0, nhận {n_trajectories}")
-    return math.ceil(n_trajectories / batch_size)
+    return 2 * math.ceil(n_trajectories / batch_size)
 
 
 def compute_ceiling(
@@ -633,19 +639,22 @@ def compute_ceiling(
     batch_size: int,
     max_cost_per_call: int,
     factor: float = CEILING_SAFETY_FACTOR,
+    rounds: int = 1,
 ) -> int:
-    """Trần token một vòng (A.4).
+    """Trần token của một chuỗi vòng học (A.4; nhiều vòng: gói 6S S1).
 
-    Lần gọi tối đa x chi phí/lần gọi lớn nhất đã đo x hệ số an toàn
-    (mặc định 1,5). Trần là tham số tính lúc chạy, không phải con số
-    viết sẵn.
+    Lần gọi tối đa (đã gồm lượt response) x số vòng x chi phí/lần gọi
+    lớn nhất đã đo x hệ số an toàn (mặc định 1,5). Trần là tham số
+    tính lúc chạy, không phải con số viết sẵn.
     """
     if max_cost_per_call < 1:
         raise ValueError(f"chi phí/lần gọi lớn nhất phải >= 1, nhận {max_cost_per_call}")
     if factor <= 0.0:
         raise ValueError(f"hệ số an toàn phải dương, nhận {factor}")
+    if rounds < 1:
+        raise ValueError(f"số vòng phải >= 1, nhận {rounds}")
     calls = max_reflector_calls(n_trajectories=n_trajectories, batch_size=batch_size)
-    return math.ceil(calls * max_cost_per_call * factor)
+    return math.ceil(calls * rounds * max_cost_per_call * factor)
 
 
 def build_reflector(
@@ -1173,6 +1182,7 @@ def run_model_round(
     connect: RoleConnect,
     n_draws: int,
     carried_wall_time: float = 0.0,
+    learning_rounds: int = 1,
 ) -> dict[str, Any]:
     """Chạy một vòng học có mô hình: round -> DB -> chỉ số -> mục bản đồ.
 
@@ -1249,14 +1259,24 @@ def run_model_round(
     )
     started = time.monotonic()
     try:
-        outcome = run_learning_round(
-            learning_round,
-            reflect=reflector.reflect,
-            measures_for=measures_for,
-            candidate_id_for=make_candidate_id_for(
-                start=len(checkpoint.candidate_ids) if checkpoint is not None else 0
-            ),
+        candidate_id_for = make_candidate_id_for(
+            start=len(checkpoint.candidate_ids) if checkpoint is not None else 0
         )
+        if learning_rounds > 1:
+            outcome = run_learning_rounds(
+                learning_round,
+                rounds=learning_rounds,
+                reflect=reflector.reflect,
+                measures_for=measures_for,
+                candidate_id_for=candidate_id_for,
+            )
+        else:
+            outcome = run_learning_round(
+                learning_round,
+                reflect=reflector.reflect,
+                measures_for=measures_for,
+                candidate_id_for=candidate_id_for,
+            )
         status = "succeeded"
         error_note = ""
     except BudgetExceededError as exc:
@@ -1339,7 +1359,7 @@ def run_model_round(
         if ratio > CEILING_USED_WARNING_RATIO and status == "succeeded":
             note += " — CẢNH BÁO: đã dùng quá 70% trần, xem lại hệ số trần (A.4)"
     note += resume_note
-    return _build_entry(
+    entry = _build_entry(
         condition=condition,
         tenant=tenant,
         run_id=db_result["run_id"],
@@ -1362,6 +1382,34 @@ def run_model_round(
         wabo_rule_count=0,
         cache_hits=0,
         note=note,
+    )
+    entry["learning_rounds"] = learning_rounds
+    entry["promoted_facts"] = len(outcome.promoted_keys)
+    entry["duplicates_dropped"] = outcome.duplicates_dropped
+    entry["promotion_warning"] = False
+    if status == "succeeded" and outcome.fact_rows and not outcome.promoted_keys:
+        baseline = compute_round_metrics(
+            measured_facts=facts,
+            tenant_data=tenant.tenant_data,
+            condition=condition,
+            n_draws=n_draws,
+            seed=seed,
+        )
+        if _metrics_equal(metrics, baseline):
+            entry["promotion_warning"] = True
+            entry["note"] = (
+                f"{entry['note']}; CẢNH BÁO S6: vòng học sinh "
+                f"{len(outcome.fact_rows)} hàng fact nhưng không fact nào được "
+                "nâng và chỉ số trùng đường cơ sở đầu vào"
+            )
+    return entry
+
+
+def _metrics_equal(left: MetricsWithCI, right: MetricsWithCI) -> bool:
+    """Bốn chỉ số điểm có trùng nhau không (sai số 1e-9)."""
+    names = ("precision", "recall", "violation_rate", "negative_transfer")
+    return all(
+        abs(getattr(left, name).value - getattr(right, name).value) <= 1e-9 for name in names
     )
 
 
@@ -1518,6 +1566,13 @@ def main(argv: list[str] | None = None) -> int:
         "thật sự chạy tiếp)",
     )
     parser.add_argument(
+        "--learning-rounds",
+        type=int,
+        default=1,
+        help="số vòng của chuỗi học có nâng cấp trial→active (mặc định 1 = "
+        "hành vi cũ không nâng cấp; gói 6S dùng 3)",
+    )
+    parser.add_argument(
         "--checkpoint-dir",
         type=Path,
         default=Path("checkpoints"),
@@ -1548,6 +1603,9 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.learning_rounds < 1:
+        print(f"--learning-rounds phải >= 1, nhận {args.learning_rounds}", file=sys.stderr)
+        return 2
     if args.ceiling_factor <= 0.0:
         print(f"--ceiling-factor phải dương, nhận {args.ceiling_factor}", file=sys.stderr)
         return 2
@@ -1563,6 +1621,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"không nạp được cấu hình: {exc}", file=sys.stderr)
         return 2
     config_hash = compute_config_hash(settings)
+    if args.learning_rounds > 1:
+        # Số vòng là một phần của cấu hình chạy: checkpoint của chuỗi
+        # 3 vòng không được lẫn với checkpoint một vòng cùng settings.
+        config_hash = hashlib.sha256(
+            f"{config_hash}:learning_rounds={args.learning_rounds}".encode()
+        ).hexdigest()
     code_commit = args.code_commit or _git_head()
     if code_commit is None:
         print(
@@ -1710,6 +1774,7 @@ def main(argv: list[str] | None = None) -> int:
                     batch_size=settings.reflector_batch_size,
                     max_cost_per_call=args.max_cost_per_call,
                     factor=args.ceiling_factor,
+                    rounds=args.learning_rounds,
                 )
                 entry = run_model_round(
                     tenant=tenant,
@@ -1725,6 +1790,7 @@ def main(argv: list[str] | None = None) -> int:
                     connect=connect,
                     n_draws=settings.bootstrap_draws,
                     carried_wall_time=args.carried_wall_time,
+                    learning_rounds=args.learning_rounds,
                 )
                 entry["document_base"] = doc_base
                 entry["wabo_rules"] = wabo_count

@@ -2,8 +2,12 @@
 
 Spec (dòng 76): Reflector nhận lô trajectory hoặc tài liệu quy trình của
 tenant, cùng fact hiện hành của tenant và của `global`, trả Insight (ràng
-buộc Declare đề xuất, kèm case làm bằng chứng); một lần gọi mô hình mỗi lô,
-giải mã có ràng buộc theo JSON schema Declare (6.2).
+buộc Declare đề xuất, kèm case làm bằng chứng); giải mã có ràng buộc theo
+JSON schema Declare (6.2). Đường trace: một lần gọi mô hình mỗi lô, cộng
+thêm một lần gọi riêng mẫu `response` khi lần gọi chính không sinh luật
+`response` nào (S5b, 02/12/2026 — lượt chạy 11.2 sinh 6.820 insight toàn
+`precedence`, `response` = 0; lần gọi riêng dùng schema ép enum
+`["response"]` nên mô hình không thể trả `precedence` ở tầng giải mã).
 
 BĐ3 (dòng 88): đầu ra luôn đúng lược đồ — adapter 6.1 kiểm lại ở phía host,
 Reflector parse lại bằng `parse_reflector_output` (6.2); sai thì cả lô thất
@@ -24,7 +28,16 @@ lỗi, không trả kết quả rỗng im lặng.
 Quyết định thiết kế (ghi rõ để review):
 - Trần cắt theo thứ tự mô hình trả về (luật đầu giữ lại): mô hình liệt kê
   luật tin nhất trước là giả thuyết hợp lý nhất khi không có số đo; sắp
-  xếp lại theo khóa canonical sẽ mất thứ tự đó.
+  xếp lại theo khóa canonical sẽ mất thứ tự đó. Trần áp dụng từng lượt
+  gọi (schema `maxItems` từng lượt): lượt response riêng có trần riêng,
+  insight hai lượt gộp theo thứ tự lượt chính trước, lượt response sau —
+  không cắt gộp, nếu không lượt chính đủ trần sẽ đẩy hết luật response
+  ra khỏi kết quả (S5b, 02/12/2026).
+- Prompt trace mang định nghĩa hai mẫu + hai ví dụ mẫu (S5a,
+  02/12/2026): prompt cũ chỉ nêu tên hai mẫu, mô hình Qwen3-8B với
+  `/no_think` mặc định gắn mọi mẫu thứ tự thành `precedence` (lượt chạy
+  11.2: `response` = 0 ở cả 5 tenant). Đường tài liệu v6 có ví dụ cả hai
+  mẫu và sinh được `response` — prompt trace nay theo cùng cách.
 - Case trong lô là bằng chứng mô hình đã thấy (ghi trong prompt); kiểm
   đúng/sai từng luật là việc của Governor và phép đo (BĐ3), không phải
   của Reflector — nên Reflector không tính support từng luật.
@@ -113,10 +126,12 @@ class GroundedCallResult:
 class Reflector:
     """Reflector: trajectory/tài liệu thành Insight, theo lô, có trần đầu ra.
 
-    Một lần gọi mô hình mỗi lô (spec dòng 76). `reflect` khớp chữ ký
-    `ReflectorFn` của coordinator nên truyền trực tiếp làm `reflect=` cho
-    `run_learning_round`; `reflect_document` là đường vào thứ hai (tài liệu
-    quy trình, vd luật Wabo — task 9.1 dùng sau).
+    Đường trace: một lần gọi mô hình mỗi lô, cộng một lần gọi riêng mẫu
+    `response` khi lần gọi chính không sinh luật `response` nào (S5b).
+    `reflect` khớp chữ ký `ReflectorFn` của coordinator nên truyền trực
+    tiếp làm `reflect=` cho `run_learning_round`; `reflect_document` là
+    đường vào thứ hai (tài liệu quy trình, vd luật Wabo — task 9.1 dùng
+    sau).
     """
 
     def __init__(
@@ -149,12 +164,22 @@ class Reflector:
         """Một lô trajectory thành Insight — khớp `ReflectorFn` của coordinator.
 
         Chia trajectory thành lô theo `batch_size`, mỗi lô một lần gọi mô
-        hình; Insight từ trace có `scope="tenant"`. Mỗi Insight mang
+        hình chính; Insight từ trace có `scope="tenant"`. Mỗi Insight mang
         `evidence_episode_ids` là id episode thể hiện mẫu của luật nó mang
         (tính từ trajectory của lô — xem `_evidence_for_rule`); luật nào
         không có trajectory nào thể hiện mẫu thì evidence rỗng. Lô rỗng thì
         trả kết quả rỗng, không gọi mô hình. Một lô nào thất bại thì cả lần
         gọi này thất bại (`ReflectorBatchError`) — không trả insight nửa vời.
+
+        Lượt gọi riêng `response` (S5b, 02/12/2026): lần gọi chính của một
+        lô không sinh luật `response` nào thì gọi thêm một lần cho chính
+        lô đó với prompt chỉ hỏi `response` + schema ép enum `["response"]`
+        (`trace_output_schema(template="response")`); insight hai lượt gộp
+        theo thứ tự lượt chính trước, lượt response sau, token cộng dồn cả
+        hai lượt. Lần gọi chính đã có `response` thì không gọi lượt hai —
+        không tốn token thừa. Trần `max_insights_per_batch` áp dụng từng
+        lượt (schema `maxItems` từng lượt), không cắt gộp. Lượt hai thất
+        bại thì cả lô thất bại như mọi lần gọi hỏng.
         """
         ordered = tuple(trajectories)
         if not ordered:
@@ -173,6 +198,25 @@ class Reflector:
             insights.extend(
                 _rules_to_insights(
                     rules,
+                    source=InsightSource.TRACE,
+                    scope="tenant",
+                    trajectories=batch,
+                    cap=self._max_insights_per_batch,
+                )
+            )
+            if any(rule.template == "response" for rule in rules):
+                continue
+            response_rules, response_in, response_out = self._call_model(
+                _trace_response_prompt(batch, facts, max_rules=self._max_insights_per_batch),
+                json_schema=trace_output_schema(
+                    max_rules=self._max_insights_per_batch, template="response"
+                ),
+            )
+            tokens_in += response_in
+            tokens_out += response_out
+            insights.extend(
+                _rules_to_insights(
+                    response_rules,
                     source=InsightSource.TRACE,
                     scope="tenant",
                     trajectories=batch,
@@ -420,24 +464,57 @@ def _attributes_text(attributes: dict[str, Any]) -> str:
     return " [" + ", ".join(parts) + "]"
 
 
-def _trace_batch_prompt(
-    batch: Sequence[Trajectory], facts: Sequence[FactRead], *, max_rules: int
-) -> str:
-    """Prompt cho một lô trajectory: trace + fact hiện hành.
+#: Định nghĩa hai mẫu Declare tầng 1 cho prompt trace (S5a, 02/12/2026):
+#: prompt cũ chỉ nêu tên hai mẫu, mô hình mặc định gắn mọi mẫu thứ tự
+#: thành `precedence` (lượt chạy 11.2: `response` = 0 ở cả 5 tenant).
+#: Định nghĩa viết theo ngữ nghĩa kiểm chứng của `_evidence_for_rule` /
+#: miner: `response` ràng buộc chiều A→B, `precedence` ràng buộc chiều
+#: B←A — hai mẫu khác nhau ở hoạt động nào bị ràng buộc, không phải ở
+#: thứ tự quan sát được trong một trace đơn lẻ.
+TRACE_TEMPLATE_DEFINITIONS = (
+    "Định nghĩa hai mẫu:\n"
+    "- response(A, B): mỗi lần A xuất hiện trong một case thì B xuất hiện "
+    "sau đó trong cùng case.\n"
+    "- precedence(A, B): B chỉ xuất hiện khi A đã xuất hiện trước đó "
+    "trong case."
+)
 
-    `max_rules` là trần số luật mỗi lô (tham số cấu hình của Reflector,
-    bất biến 4): dòng trần trong prompt và `maxItems` của schema cùng
-    sinh từ một giá trị này — prompt là chỉ dẫn mềm, schema là chặn
-    cứng ở tầng giải mã (lỗi 11.2 P1 01/12/2026: chỉ dẫn mềm bị bỏ
-    qua, liệt kê tới đầy context làm JSON bị cắt cụt).
-    """
-    lines = [
-        "Đề xuất luật thứ tự Declare (response/precedence) từ các trace sau.",
-        "Chỉ đề xuất luật có bằng chứng trong trace; trả JSON theo lược đồ.",
-        f"Tối đa {max_rules} luật.",
-        "",
-        "Trace (case_id: hoạt động theo thứ tự):",
-    ]
+#: Ví dụ mẫu response cho prompt trace: cùng luật response đầu tiên của
+#: `DOCUMENT_FEW_SHOT_EXAMPLES` (từ vựng BPIC/Wabo, trích dẫn nguyên văn
+#: đoạn 30) — đường tài liệu sinh được response với ví dụ này.
+TRACE_RESPONSE_EXAMPLE = (
+    '{"template": "response", "activation": "ontwerpbesluit", "target": '
+    '"ter inzage", "source": "In gevallen waarin een ander bestuursorgaan '
+    "dan burgemeester en wethouders bevoegd gezag is, ligt het "
+    "ontwerpbesluit, met de daarop betrekking hebbende stukken die "
+    "redelijkerwijs nodig zijn voor een beoordeling van het ontwerpbesluit, "
+    "tevens ter inzage in de gemeente waar het betrokken project in "
+    'hoofdzaak zal worden of wordt uitgevoerd."}'
+)
+
+#: Ví dụ mẫu precedence cho prompt trace: cùng luật precedence thứ hai
+#: của `DOCUMENT_FEW_SHOT_EXAMPLES` (trích dẫn nguyên văn đoạn 31).
+TRACE_PRECEDENCE_EXAMPLE = (
+    '{"template": "precedence", "activation": "ter inzage", "target": '
+    '"beroep", "source": "De termijn voor indiening van een beroepschrift '
+    "tegen het besluit houdende de aanwijzing vangt aan met ingang van de "
+    'dag na die waarop dit besluit ter inzage is gelegd."}'
+)
+
+#: Khối ví dụ mẫu của prompt trace chính: câu mở đầu nói rõ ví dụ chỉ để
+#: tham khảo cách trích, không dùng lại (cùng cách mở đầu của
+#: `DOCUMENT_FEW_SHOT_EXAMPLES`).
+TRACE_FEW_SHOT_EXAMPLES = (
+    "Ví dụ mẫu (chỉ để tham khảo cách trích, không dùng lại các luật này):\n"
+    + TRACE_RESPONSE_EXAMPLE
+    + "\n"
+    + TRACE_PRECEDENCE_EXAMPLE
+)
+
+
+def _trace_block_lines(batch: Sequence[Trajectory], facts: Sequence[FactRead]) -> list[str]:
+    """Khối trace + fact hiện hành dùng chung cho hai prompt đường trace."""
+    lines = ["Trace (case_id: hoạt động theo thứ tự):"]
     for trajectory in batch:
         lines.append(
             f"- {trajectory.case_id}{_attributes_text(trajectory.attributes)}: "
@@ -447,6 +524,62 @@ def _trace_batch_prompt(
     lines.append("Fact hiện hành (đừng đề xuất lại):")
     lines.append(_facts_block(facts))
     lines.append("/no_think")
+    return lines
+
+
+def _trace_batch_prompt(
+    batch: Sequence[Trajectory], facts: Sequence[FactRead], *, max_rules: int
+) -> str:
+    """Prompt cho một lô trajectory: định nghĩa + ví dụ + trace + fact hiện hành.
+
+    `max_rules` là trần số luật mỗi lô (tham số cấu hình của Reflector,
+    bất biến 4): dòng trần trong prompt và `maxItems` của schema cùng
+    sinh từ một giá trị này — prompt là chỉ dẫn mềm, schema là chặn
+    cứng ở tầng giải mã (lỗi 11.2 P1 01/12/2026: chỉ dẫn mềm bị bỏ
+    qua, liệt kê tới đầy context làm JSON bị cắt cụt).
+
+    Khối định nghĩa hai mẫu + hai ví dụ mẫu (S5a, 02/12/2026) đứng
+    trước khối trace, cùng vị trí khối ví dụ của prompt tài liệu v6:
+    prompt cũ chỉ nêu tên hai mẫu nên mô hình gắn mọi mẫu thứ tự
+    thành `precedence` (lượt chạy 11.2: `response` = 0 ở cả 5
+    tenant). `/no_think` giữ ở cuối prompt như trước.
+    """
+    lines = [
+        "Đề xuất luật thứ tự Declare (response/precedence) từ các trace sau.",
+        "Chỉ đề xuất luật có bằng chứng trong trace; trả JSON theo lược đồ.",
+        f"Tối đa {max_rules} luật.",
+        TRACE_TEMPLATE_DEFINITIONS,
+        TRACE_FEW_SHOT_EXAMPLES,
+        "",
+    ]
+    lines.extend(_trace_block_lines(batch, facts))
+    return "\n".join(lines)
+
+
+def _trace_response_prompt(
+    batch: Sequence[Trajectory], facts: Sequence[FactRead], *, max_rules: int
+) -> str:
+    """Prompt lượt gọi riêng `response` cho một lô trajectory (S5b).
+
+    Chỉ hỏi luật `response`: định nghĩa riêng mẫu response + ví dụ
+    response duy nhất; schema đi kèm ép enum `["response"]`
+    (`trace_output_schema(template="response")`) nên mô hình không
+    thể trả `precedence` ở tầng giải mã — prompt là chỉ dẫn mềm,
+    schema là chặn cứng, cùng nguyên tắc trần cứng FIX 4. Khối trace
+    + fact hiện hành dùng chung với prompt chính (`_trace_block_lines`),
+    `/no_think` ở cuối như prompt chính.
+    """
+    lines = [
+        "Đề xuất luật thứ tự Declare mẫu response từ các trace sau.",
+        "Chỉ đề xuất luật response có bằng chứng trong trace; trả JSON theo lược đồ.",
+        f"Tối đa {max_rules} luật.",
+        "Định nghĩa: response(A, B): mỗi lần A xuất hiện trong một case "
+        "thì B xuất hiện sau đó trong cùng case.",
+        "Ví dụ mẫu (chỉ để tham khảo cách trích, không dùng lại luật này):",
+        TRACE_RESPONSE_EXAMPLE,
+        "",
+    ]
+    lines.extend(_trace_block_lines(batch, facts))
     return "\n".join(lines)
 
 

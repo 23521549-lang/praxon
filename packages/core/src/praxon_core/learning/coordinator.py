@@ -35,7 +35,7 @@ import hashlib
 import json
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Protocol
 
@@ -47,7 +47,12 @@ from praxon_core.learning.applier import (
     build_fact_close,
     promote_candidate,
 )
-from praxon_core.learning.candidate import Candidate, DecisionVerdict, GovernorResult
+from praxon_core.learning.candidate import (
+    Candidate,
+    DecisionVerdict,
+    FactStatus,
+    GovernorResult,
+)
 from praxon_core.learning.checkpoint import (
     Checkpoint,
     CheckpointStore,
@@ -67,9 +72,9 @@ from praxon_core.learning.event_log import (
     role_call_event,
 )
 from praxon_core.learning.generator import EpisodeRow, Trajectory, replay
-from praxon_core.learning.governor import decide
+from praxon_core.learning.governor import TrialFact, decide, evaluate_promotions
 from praxon_core.learning.measures import Measures
-from praxon_core.learning.payload import FactPayload
+from praxon_core.learning.payload import FactPayload, statement_for
 from praxon_core.learning.rules import RuleTable
 from praxon_core.repositories.events import EventRow
 from praxon_core.repositories.facts import FactClose, FactRow
@@ -367,7 +372,7 @@ class LearningRound:
 
 @dataclass(frozen=True)
 class RoundOutcome:
-    """Kết quả một vòng học: hàng để người gọi ghi xuống DB.
+    """Kết quả một vòng học (hoặc một chuỗi vòng): hàng để người gọi ghi xuống DB.
 
     `decisions` và `candidate_ids` song song theo thứ tự: `candidate_ids[i]`
     là id người gọi gán cho `decisions[i].candidate` khi ghi bảng
@@ -378,6 +383,17 @@ class RoundOutcome:
     người gọi ghi `run` trước, lấy id rồi điền vào event trước khi ghi
     (xem `repositories.events.insert_event`). `run_row` mang đủ sáu
     trường điều kiện tái lập + token vào ra, trạng thái `succeeded`.
+
+    Chuỗi nhiều vòng (gói 6S S1+S3, 02/12/2026): `promoted_keys` là khóa
+    `(scope, canonical_key)` đã nâng trial → active tích lũy TOÀN CHUỖI
+    (mọi vòng, theo thứ tự nâng; fact tương ứng trong `fact_rows` mang
+    `status="active"`); `duplicates_dropped` là tổng số insight trùng
+    khóa đã bỏ trước Curator tích lũy toàn chuỗi (khử trùng chéo chunk
+    trong từng vòng). `insights` giữ MỌI insight Reflector đề xuất, kể
+    cả insight trùng bị bỏ (hợp đồng cũ của outcome: `insights` là đầu
+    ra Reflector; số bị bỏ nằm ở `duplicates_dropped`). Chạy một vòng
+    bằng `run_learning_round` (không nâng cấp) thì `promoted_keys`
+    rỗng.
     """
 
     trajectories: tuple[Trajectory, ...]
@@ -388,6 +404,8 @@ class RoundOutcome:
     fact_closes: tuple[FactClose, ...]
     events: tuple[EventRow, ...]
     run_row: RunRow
+    promoted_keys: tuple[tuple[str, str], ...] = ()
+    duplicates_dropped: int = 0
 
 
 class BudgetExceededError(Exception):
@@ -436,12 +454,14 @@ class _BudgetExceededError(Exception):
 def _budget_calls(trajectory_count: int, batch_size: int) -> int:
     """Số lần gọi mô hình tối đa cho chừng này trajectory.
 
-    Reflector gọi đúng một lần mỗi lô `batch_size` trajectory (E5) nên
-    đây là chặn trên đúng của số lần gọi trong lô; lô rỗng thì 0 lần gọi.
+    Reflector gọi tối đa hai lần mỗi lô `batch_size` trajectory: lần
+    chính và lượt riêng cho response khi lần chính không sinh luật
+    response nào (gói 6S S5b, 02/12/2026) — nên chặn trên đúng là
+    hai lần số lô; lô rỗng thì 0 lần gọi.
     """
     if trajectory_count <= 0:
         return 0
-    return math.ceil(trajectory_count / batch_size)
+    return 2 * math.ceil(trajectory_count / batch_size)
 
 
 def _check_token_budget(
@@ -470,7 +490,15 @@ def _check_token_budget(
 
 @dataclass(frozen=True)
 class _ChunkResult:
-    """Kết quả xử lý một lô case: các phần tích lũy của `RoundOutcome`."""
+    """Kết quả xử lý một lô case: các phần tích lũy của `RoundOutcome`.
+
+    `duplicates_dropped` là số insight của lô bị bỏ vì trùng khóa với
+    insight đã thấy trước đó trong vòng (gói 6S S3). `retired_learned_
+    keys` là khóa fact học được từ vòng trước bị RETIRE/CONTRADICT đã
+    duyệt trong lô — vòng ngoài đánh dấu hàng fact tương ứng `retired`
+    thay vì phát `FactClose` (fact học được chưa ghi DB nên không có id
+    DB để đóng).
+    """
 
     trajectories: tuple[Trajectory, ...]
     insights: tuple[Insight, ...]
@@ -481,6 +509,8 @@ class _ChunkResult:
     events: tuple[EventRow, ...]
     tokens_in: int
     tokens_out: int
+    duplicates_dropped: int = 0
+    retired_learned_keys: tuple[tuple[str, str], ...] = ()
 
 
 def _run_chunk(
@@ -494,6 +524,8 @@ def _run_chunk(
     reflect: ReflectorFn,
     measures_for: MeasuresFn,
     candidate_id_for: Callable[[], str],
+    seen_insight_keys: set[tuple[str, str]],
+    learned_keys: frozenset[tuple[str, str]] = frozenset(),
     tokens_in: int = 0,
     tokens_out: int = 0,
     token_budget_total: int = 0,
@@ -505,6 +537,26 @@ def _run_chunk(
     Đây là thân cũ của `run_learning_round`, tách ra để vòng học chia được
     thành nhiều lô (task 10.3): mỗi lô chạy đúng chuỗi sáu vai như một vòng
     đầy đủ, chỉ khác là chỉ nhận hàng episode của lô đó.
+
+    Khử trùng insight (gói 6S S3, 02/12/2026): `seen_insight_keys` là tập
+    khóa `(scope, canonical_key)` của insight đã qua Curator trong vòng
+    hiện tại, do vòng ngoài giữ và truyền vào từng lô (hàm này cập nhật
+    tại chỗ). Insight trùng khóa với insight đã thấy bị bỏ TRƯỚC Curator
+    và đếm vào `duplicates_dropped` — Reflector đề xuất cùng một luật ở
+    nhiều lô không còn sinh candidate trùng lặp. `insights` của kết quả
+    vẫn giữ mọi insight Reflector đề xuất (kể cả insight bị bỏ) để hợp
+    đồng outcome cũ không đổi; chỉ candidate/fact mới bị khử trùng.
+    Insight trùng với fact đầu vào không bị bỏ ở đây (khóa fact không
+    nằm trong tập đã thấy): nó vẫn qua Curator thành CONFIRM như cũ.
+    `canonical_key` đã mã cả template + activation + target +
+    condition; `scope` đi kèm vì cùng một luật ở phạm vi tenant và
+    global là hai candidate khác nhau.
+
+    RETIRE/CONTRADICT lên fact học được ở vòng trước (`learned_keys`):
+    fact đó chưa ghi DB nên không phát `FactClose` (không có id DB để
+    đóng); khóa của nó vào `retired_learned_keys` để vòng ngoài đánh dấu
+    hàng fact `retired`. RETIRE/CONTRADICT lên fact đầu vào vẫn phát
+    `FactClose` như cũ.
 
     Trần token (task 10.4): `tokens_in`/`tokens_out` là token đã dùng từ
     đầu vòng (gồm cả checkpoint resume); điểm kiểm đặt sau `replay`
@@ -555,7 +607,14 @@ def _run_chunk(
     candidate_ids: list[str] = []
     fact_rows: list[FactRow] = []
     fact_closes: list[FactClose] = []
+    duplicates_dropped = 0
+    retired_learned_keys: list[tuple[str, str]] = []
     for insight in reflector_result.insights:
+        insight_key = (insight.scope, insight.canonical_key)
+        if insight_key in seen_insight_keys:
+            duplicates_dropped += 1
+            continue
+        seen_insight_keys.add(insight_key)
         deltas = curate(insight, list(facts))
         events.append(
             role_call_event(
@@ -585,7 +644,13 @@ def _run_chunk(
             approved = result.candidate.model_copy(update={"status": "approved"})
             kind = FactPayload.model_validate(approved.payload).kind
             if kind in (DeltaKind.RETIRE.value, DeltaKind.CONTRADICT.value):
-                fact_closes.append(build_fact_close(approved, retired_at=retired_at))
+                affected = delta.fact
+                if affected is not None and (
+                    (affected.scope, affected.canonical_key) in learned_keys
+                ):
+                    retired_learned_keys.append((affected.scope, affected.canonical_key))
+                else:
+                    fact_closes.append(build_fact_close(approved, retired_at=retired_at))
             if kind in (DeltaKind.ADD.value, DeltaKind.CONTRADICT.value):
                 if approved.target_scope == "tenant":
                     fact_rows.append(
@@ -608,6 +673,8 @@ def _run_chunk(
         events=tuple(events),
         tokens_in=chunk_tokens_in,
         tokens_out=chunk_tokens_out,
+        duplicates_dropped=duplicates_dropped,
+        retired_learned_keys=tuple(retired_learned_keys),
     )
 
 
@@ -622,8 +689,67 @@ def _case_order(rows: Sequence[EpisodeRow]) -> list[str]:
     return order
 
 
+def _fact_row_to_fact_read(row: FactRow, *, tenant_id: str) -> FactRead:
+    """Hàng fact học được thành `FactRead` cho vòng sau (Curator/Reflector đọc).
+
+    Id theo cùng quy ước driver dùng cho fact đầu vào
+    (`{tenant_id}:{canonical_key}`); hàng thiếu activation/target thì
+    chuỗi rỗng (Curator so khóa canonical, không đọc hai trường này để
+    so khớp chính). Trạng thái lấy nguyên từ hàng (`trial`/`active`).
+    """
+    return FactRead(
+        id=f"{tenant_id}:{row.canonical_key}",
+        scope=row.scope,
+        canonical_key=row.canonical_key,
+        template=row.template,
+        activation=row.activation or "",
+        target=row.target or "",
+        condition=row.condition,
+        status=FactStatus(row.status),
+    )
+
+
+def _current_facts(
+    input_facts: Sequence[FactRead],
+    fact_rows: Sequence[FactRow],
+    fact_closes: Sequence[FactClose],
+    *,
+    tenant_id: str,
+) -> tuple[tuple[FactRead, ...], frozenset[tuple[str, str]]]:
+    """Tập fact đầu vòng sau: đầu vào còn hiệu lực + fact học được tích lũy.
+
+    Fact đầu vào đã bị đóng (`fact_closes`) thì bỏ; fact học được ghi đè
+    theo `(scope, canonical_key)` giữ dòng cuối (như `measured_fact_set`
+    của driver); hàng học được mang `status="retired"` thì khóa đó biến
+    mất khỏi tập (kể cả khi nó ghi đè một fact đầu vào cùng khóa). Trả
+    kèm tập khóa đến từ fact học được để `_run_chunk` phân biệt
+    RETIRE/CONTRADICT lên fact học được với fact đầu vào.
+    """
+    closed_ids = {close.fact_id for close in fact_closes}
+    by_key: dict[tuple[str, str], FactRead] = {}
+    for fact in input_facts:
+        if fact.id not in closed_ids:
+            by_key[(fact.scope, fact.canonical_key)] = fact
+    learned_last: dict[tuple[str, str], FactRow] = {}
+    for row in fact_rows:
+        learned_last[(row.scope, row.canonical_key)] = row
+    learned_keys: set[tuple[str, str]] = set()
+    for key, row in learned_last.items():
+        by_key[key] = _fact_row_to_fact_read(row, tenant_id=tenant_id)
+        learned_keys.add(key)
+    current = tuple(fact for fact in by_key.values() if fact.status is not FactStatus.RETIRED)
+    learned_current = frozenset(
+        key for key in learned_keys if by_key[key].status is not FactStatus.RETIRED
+    )
+    return current, learned_current
+
+
 def _check_resume_matches(
-    round: LearningRound, checkpoint: Checkpoint, case_order: list[str]
+    round: LearningRound,
+    checkpoint: Checkpoint,
+    case_order: list[str],
+    *,
+    rounds: int = 1,
 ) -> None:
     """Từ chối chạy tiếp khi checkpoint không thuộc về vòng này.
 
@@ -632,6 +758,13 @@ def _check_resume_matches(
     thì ranh giới lô đổi theo, chạy tiếp sẽ xử lý sai case). Khác một giá
     trị là raise — không chạy tiếp từ checkpoint lạ, không đoán.
 
+    Chuỗi nhiều vòng (gói 6S S1): checkpoint thuộc vòng
+    `checkpoint.round_index` của chuỗi; chuỗi mới khai `rounds` vòng thì
+    `round_index` phải nhỏ hơn `rounds` (checkpoint ở vòng ngoài chuỗi
+    khai là checkpoint của chuỗi khác). `run_learning_round` khai
+    `rounds=1` nên checkpoint vòng ≥ 1 bị từ chối ở đó. Checkpoint cũ
+    thiếu trường vòng đọc mặc định 0, qua kiểm này như trước.
+
     Trần token (task 10.4, Phụ lục A.3): checkpoint có
     `config_hash_no_budget` thì so hash-trừ-trần thay vì hash toàn phần,
     và trần mới (đổi hay giữ nguyên) phải `== 0` hoặc `>` token đã dùng
@@ -639,6 +772,8 @@ def _check_resume_matches(
     hash-trừ-trần thì dùng luật nghiêm ngặt cũ (hash toàn phần phải khớp).
     """
     mismatches: list[str] = []
+    if checkpoint.round_index >= rounds:
+        mismatches.append("round_index")
     if checkpoint.tenant_id != round.tenant_id:
         mismatches.append("tenant_id")
     if checkpoint.seed != round.seed:
@@ -682,50 +817,25 @@ def _check_resume_matches(
         )
 
 
-def run_learning_round(
+def _run_learning_chain(
     round: LearningRound,
     *,
+    rounds: int,
+    promote: bool,
     reflect: ReflectorFn,
     measures_for: MeasuresFn,
     candidate_id_for: Callable[[], str],
 ) -> RoundOutcome:
-    """Chạy một vòng học: nối sáu vai, trả hàng để ghi `run` + event + fact.
+    """Thân dùng chung của một vòng (`run_learning_round`) và chuỗi vòng.
 
-    Thứ tự: khóa phần đo (từ chối trước khi vai nào chạy) → Generator
-    replay → Reflector (tiêm vào) → mỗi insight: Curator → Governor →
-    nếu AUTO_APPROVE thì Applier (scope tenant) hoặc Promoter (scope
-    global) xây hàng fact. Candidate AUTO_APPROVE được ghi
-    `status="approved"` trước khi áp — Governor chỉ ra verdict, không
-    tự đổi trạng thái candidate (xem chuỗi Curator→Governor→Applier).
-
-    `target_scope` ở đây chỉ có thể là `'tenant'`/`'global'`:
-    `to_candidate` đã ánh xạ mọi scope Insight về hai giá trị này,
-    Governor và `model_copy` không đổi `target_scope` — nên nhánh
-    `else` fail-fast cũ (raise khi scope lạ) đã bị xóa vì không còn
-    giá trị nào tới được nó. Đường mới tạo Candidate phải giữ bất
-    biến này (xem `human_decision_to_candidate`, đã chặn scope lạ).
-
-    Checkpoint (task 10.3, spec dòng 215): khi `checkpoint_every_n_cases`
-    > 0 thì episode chia thành lô N case; sau mỗi lô ghi một checkpoint
-    (fact, candidate đang chờ, con trỏ case, bộ nhớ đệm) vào
-    `checkpoint_store`. Lô đang chạy mà hỏng thì công việc của lô đó bỏ
-    hết — checkpoint chỉ ghi ở ranh giới lô, nên chạy tiếp từ checkpoint
-    mới nhất là chạy lại đúng lô dở đó, không quyết lại candidate đã
-    quyết. `resume_from` cho sẵn thì bỏ qua các case đã xong, nạp lại
-    trạng thái tích lũy + bộ nhớ đệm rồi chạy tiếp các case còn lại.
-
-    Trần token (task 10.4, spec dòng 217): khi `token_budget_total` > 0
-    thì mỗi lô kiểm trần sau `replay`, trước `reflect` (xem
-    `_check_token_budget`); chạm trần thì ghi checkpoint ở ranh giới lô
-    đã xong, thêm event `budget_exceeded`, dựng `RunRow`
-    `status="budget_exceeded"` rồi raise `BudgetExceededError` mang
-    partial outcome để bên gọi ghi `run` và thoát mã 3. Trần > 0 mà
-    không ghi checkpoint thì vòng bị từ chối từ đầu (validation).
-
-    Chạy lại (task 12.3, spec dòng 191): khi `is_rerun=True` thì hàng
-    `run` mang verdict tái lập (xem `build_run_row`); vòng chạy lại mà
-    không ở trên phần đo (`on_test_split=False`) thì bị từ chối từ đầu.
+    `rounds` là số vòng của chuỗi; `promote` bật cổng nâng cấp
+    trial → active cuối mỗi vòng (chuỗi nhiều vòng) hay tắt (một vòng
+    theo hành vi cũ). Mọi cơ chế còn lại — checkpoint, trần token, khóa
+    phần đo, chạy lại — dùng chung một thân này; xem docstring của hai
+    hàm công khai.
     """
+    if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 1:
+        raise ValueError("rounds phải là số nguyên ≥ 1")
     if round.on_test_split:
         check_test_split_lock(
             config_hash=round.config_hash,
@@ -775,6 +885,14 @@ def run_learning_round(
     events: list[EventRow] = []
     tokens_in = 0
     tokens_out = 0
+    current_round = 0
+    done: list[str] = []
+    seen_insight_keys: set[tuple[str, str]] = set()
+    promoted_keys: list[tuple[str, str]] = []
+    duplicates_dropped = 0
+    current_facts: tuple[FactRead, ...] = round.facts
+    learned_keys: frozenset[tuple[str, str]] = frozenset()
+    round_trajectories: list[Trajectory] = []
 
     def snapshot() -> Checkpoint:
         """Checkpoint ở ranh giới lô đã xong: trạng thái tích lũy hiện tại.
@@ -805,6 +923,12 @@ def run_learning_round(
             token_budget_total=round.token_budget_total,
             token_budget_reserve_per_call=round.token_budget_reserve_per_call,
             config_hash_no_budget=round.config_hash_no_budget,
+            round_index=current_round,
+            promoted_keys=tuple(promoted_keys),
+            duplicates_dropped=duplicates_dropped,
+            seen_insight_keys=tuple(sorted(seen_insight_keys)),
+            round_facts=current_facts,
+            learned_keys=tuple(sorted(learned_keys)),
         )
 
     def build_run_row(status: str) -> RunRow:
@@ -849,11 +973,122 @@ def run_learning_round(
             fact_closes=tuple(fact_closes),
             events=tuple(events),
             run_row=run_row,
+            promoted_keys=tuple(promoted_keys),
+            duplicates_dropped=duplicates_dropped,
+        )
+
+    def apply_promotion() -> None:
+        """Cổng nâng cấp cuối vòng: fact trial tích lũy qua cổng thì active.
+
+        Xét mọi hàng fact học được phân biệt theo `(scope, canonical_key)`
+        giữ dòng cuối mà dòng cuối còn `trial` (gồm cả vòng trước chưa
+        nâng), bằng trajectory của vòng vừa xong (phần học theo thứ tự
+        case). Khóa qua cổng: hàng cuối đổi `status` thành `active` tại
+        chỗ trong `fact_rows` tích lũy và khóa vào `promoted_keys`. Ghi
+        một event governor `promote_trial_facts` mang số đo từng khóa
+        (hash) + lý do tóm tắt, kể cả khi không khóa nào qua cổng.
+
+        Fact đầu vào còn `trial` (vd luật tài liệu Wabo của điều kiện
+        Tài liệu) cũng qua cùng cổng: khóa chưa có hàng học được mà qua
+        cổng thì thêm một hàng `active` vào `fact_rows` (candidate_id
+        None — hàng seed như fact đầu vào) để tập đo và vòng sau thấy
+        fact đã nâng. Không có bước này, luật tài liệu ở `trial` sẽ vô
+        hình với phép đo chỉ tính fact `active`.
+        """
+        last_index: dict[tuple[str, str], int] = {}
+        for index, row in enumerate(fact_rows):
+            last_index[(row.scope, row.canonical_key)] = index
+        trial_facts = [
+            TrialFact(
+                scope=fact_rows[index].scope,
+                canonical_key=fact_rows[index].canonical_key,
+                template=fact_rows[index].template,
+                activation=fact_rows[index].activation,
+                target=fact_rows[index].target,
+                condition=fact_rows[index].condition,
+            )
+            for index in last_index.values()
+            if fact_rows[index].status == FactStatus.TRIAL.value
+        ]
+        input_trial: dict[tuple[str, str], FactRead] = {}
+        for fact in current_facts:
+            key = (fact.scope, fact.canonical_key)
+            if fact.status is FactStatus.TRIAL and key not in last_index:
+                input_trial[key] = fact
+                trial_facts.append(
+                    TrialFact(
+                        scope=fact.scope,
+                        canonical_key=fact.canonical_key,
+                        template=fact.template,
+                        activation=fact.activation,
+                        target=fact.target,
+                        condition=fact.condition,
+                    )
+                )
+        result = evaluate_promotions(trial_facts, round_trajectories, round.rule_table)
+        measures_by_key = {(m.scope, m.canonical_key): m for m in result.measures}
+        for key in result.promoted_keys:
+            if key in last_index:
+                index = last_index[key]
+                fact_rows[index] = replace(fact_rows[index], status=FactStatus.ACTIVE.value)
+            else:
+                fact = input_trial[key]
+                measure = measures_by_key[key]
+                fact_rows.append(
+                    FactRow(
+                        tenant_id=("global" if fact.scope == "global" else round.tenant_id),
+                        scope=fact.scope,
+                        canonical_key=fact.canonical_key,
+                        template=fact.template,
+                        statement=statement_for(
+                            fact.template, fact.activation, fact.target, fact.condition
+                        ),
+                        status=FactStatus.ACTIVE.value,
+                        support=measure.successes,
+                        confidence=(
+                            measure.successes / measure.trials if measure.trials > 0 else 0.0
+                        ),
+                        valid_start=round.valid_start,
+                        valid_end=None,
+                        activation=fact.activation,
+                        target=fact.target,
+                        condition=fact.condition,
+                    )
+                )
+                last_index[key] = len(fact_rows) - 1
+            if key not in promoted_keys:
+                promoted_keys.append(key)
+        events.append(
+            role_call_event(
+                tenant_id=round.tenant_id,
+                actor="governor",
+                action="promote_trial_facts",
+                payload_hash=payload_hash(
+                    [
+                        {
+                            "scope": measure.scope,
+                            "canonical_key": measure.canonical_key,
+                            "tail_successes": measure.tail_successes,
+                            "tail_trials": measure.tail_trials,
+                            "successes": measure.successes,
+                            "trials": measure.trials,
+                            "posterior_probability": measure.posterior_probability,
+                            "promoted": measure.promoted,
+                        }
+                        for measure in result.measures
+                    ]
+                ),
+                reason=(
+                    f"vòng {current_round}: nâng {len(result.promoted_keys)} fact "
+                    f"trial lên active (xét {len(result.measures)} khóa)"
+                ),
+            )
         )
 
     if round.resume_from is not None:
         checkpoint = round.resume_from
-        _check_resume_matches(round, checkpoint, case_order)
+        _check_resume_matches(round, checkpoint, case_order, rounds=rounds)
+        current_round = checkpoint.round_index
         done = list(checkpoint.cases_done)
         trajectories = list(checkpoint.trajectories)
         insights = list(checkpoint.insights)
@@ -864,94 +1099,244 @@ def run_learning_round(
         events = list(checkpoint.events)
         tokens_in = checkpoint.tokens_in
         tokens_out = checkpoint.tokens_out
+        promoted_keys = list(checkpoint.promoted_keys)
+        duplicates_dropped = checkpoint.duplicates_dropped
+        seen_insight_keys = set(checkpoint.seen_insight_keys)
+        # Trajectory của vòng hiện tại là đoạn cuối của danh sách tích
+        # lũy: mỗi vòng trước đóng góp đúng len(case_order) trajectory.
+        round_trajectories = trajectories[current_round * len(case_order) :]
+        if current_round > 0:
+            # Facts đầu vòng sau nằm trong checkpoint (fact đầu vào +
+            # học được vòng trước); vòng 0 dùng round.facts như cũ.
+            current_facts = checkpoint.round_facts
+            learned_keys = frozenset(checkpoint.learned_keys)
         if round.cache is not None:
             round.cache.import_entries(checkpoint.cache_entries)
-    else:
-        done = []
-    remaining = case_order[len(done) :]
-    if remaining:
-        chunk_size = round.checkpoint_every_n_cases if checkpointing else len(remaining)
-        prefix = checkpoint_prefix(
-            tenant_id=round.tenant_id,
-            seed=round.seed,
-            config_hash=round.config_hash,
-            data_hash=round.data_hash,
-        )
-        for start in range(0, len(remaining), chunk_size):
-            chunk_cases = remaining[start : start + chunk_size]
-            chunk_set = set(chunk_cases)
-            chunk_rows = [row for row in round.episode_rows if row.case_id in chunk_set]
-            try:
-                chunk = _run_chunk(
-                    tenant_id=round.tenant_id,
-                    chunk_rows=chunk_rows,
-                    facts=round.facts,
-                    rule_table=round.rule_table,
-                    valid_start=round.valid_start,
-                    retired_at=round.retired_at,
-                    reflect=reflect,
-                    measures_for=measures_for,
-                    candidate_id_for=candidate_id_for,
-                    tokens_in=tokens_in,
-                    tokens_out=tokens_out,
-                    token_budget_total=round.token_budget_total,
-                    token_budget_reserve_per_call=round.token_budget_reserve_per_call,
-                    reflector_batch_size=round.reflector_batch_size,
-                )
-            except _BudgetExceededError as exc:
-                # Nhánh chạm trần (task 10.4, Phụ lục A.2): lô này chưa chạy
-                # nên không có việc dở — checkpoint ở ranh giới lô đã xong,
-                # event `budget_exceeded`, RunRow `budget_exceeded`, raise
-                # mang partial outcome. Ghi checkpoint lỗi thì vẫn raise
-                # với partial outcome trong bộ nhớ (R4); mất checkpoint
-                # được ghi rõ trong reason của event.
+    prefix = checkpoint_prefix(
+        tenant_id=round.tenant_id,
+        seed=round.seed,
+        config_hash=round.config_hash,
+        data_hash=round.data_hash,
+    )
+    while True:
+        remaining = case_order[len(done) :]
+        if remaining:
+            chunk_size = round.checkpoint_every_n_cases if checkpointing else len(remaining)
+            for start in range(0, len(remaining), chunk_size):
+                chunk_cases = remaining[start : start + chunk_size]
+                chunk_set = set(chunk_cases)
+                chunk_rows = [row for row in round.episode_rows if row.case_id in chunk_set]
                 try:
-                    assert store is not None  # validation đã từ chối trần không store
-                    checkpoint_key: str | None = write_checkpoint(store, snapshot(), prefix)
-                except Exception:
-                    checkpoint_key = None
-                used = tokens_in + tokens_out
-                reason = (
-                    f"vượt trần token: trần {round.token_budget_total}, đã dùng "
-                    f"{used} (in {tokens_in}, out {tokens_out}), dự trữ lô "
-                    f"{exc.reserve} ({exc.calls} lần gọi), con trỏ "
-                    f"{len(done)} case đã xong"
-                )
-                if checkpoint_key is not None:
-                    reason += f", checkpoint {checkpoint_key}"
-                else:
-                    reason += "; ghi checkpoint thất bại (không có điểm chạy tiếp)"
-                events.append(
-                    role_call_event(
+                    chunk = _run_chunk(
                         tenant_id=round.tenant_id,
-                        actor="coordinator",
-                        action="budget_exceeded",
-                        payload_hash=payload_hash(
-                            {
-                                "token_budget_total": round.token_budget_total,
-                                "tokens_used": used,
-                                "reserve": exc.reserve,
-                                "cases_done": list(done),
-                            }
-                        ),
-                        reason=reason,
+                        chunk_rows=chunk_rows,
+                        facts=current_facts,
+                        rule_table=round.rule_table,
+                        valid_start=round.valid_start,
+                        retired_at=round.retired_at,
+                        reflect=reflect,
+                        measures_for=measures_for,
+                        candidate_id_for=candidate_id_for,
+                        seen_insight_keys=seen_insight_keys,
+                        learned_keys=learned_keys,
+                        tokens_in=tokens_in,
+                        tokens_out=tokens_out,
+                        token_budget_total=round.token_budget_total,
+                        token_budget_reserve_per_call=round.token_budget_reserve_per_call,
+                        reflector_batch_size=round.reflector_batch_size,
                     )
-                )
-                raise BudgetExceededError(
-                    outcome=build_outcome(build_run_row("budget_exceeded")),
-                    checkpoint_key=checkpoint_key,
-                ) from exc
-            trajectories.extend(chunk.trajectories)
-            insights.extend(chunk.insights)
-            decisions.extend(chunk.decisions)
-            candidate_ids.extend(chunk.candidate_ids)
-            fact_rows.extend(chunk.fact_rows)
-            fact_closes.extend(chunk.fact_closes)
-            events.extend(chunk.events)
-            tokens_in += chunk.tokens_in
-            tokens_out += chunk.tokens_out
-            done.extend(chunk_cases)
-            if checkpointing:
-                assert store is not None  # đã từ chối ở đầu hàm
-                write_checkpoint(store, snapshot(), prefix)
+                except _BudgetExceededError as exc:
+                    # Nhánh chạm trần (task 10.4, Phụ lục A.2): lô này chưa chạy
+                    # nên không có việc dở — checkpoint ở ranh giới lô đã xong,
+                    # event `budget_exceeded`, RunRow `budget_exceeded`, raise
+                    # mang partial outcome. Ghi checkpoint lỗi thì vẫn raise
+                    # với partial outcome trong bộ nhớ (R4); mất checkpoint
+                    # được ghi rõ trong reason của event.
+                    try:
+                        assert store is not None  # validation đã từ chối trần không store
+                        checkpoint_key: str | None = write_checkpoint(store, snapshot(), prefix)
+                    except Exception:
+                        checkpoint_key = None
+                    used = tokens_in + tokens_out
+                    reason = (
+                        f"vượt trần token: trần {round.token_budget_total}, đã dùng "
+                        f"{used} (in {tokens_in}, out {tokens_out}), dự trữ lô "
+                        f"{exc.reserve} ({exc.calls} lần gọi), con trỏ "
+                        f"{len(done)} case đã xong"
+                    )
+                    if checkpoint_key is not None:
+                        reason += f", checkpoint {checkpoint_key}"
+                    else:
+                        reason += "; ghi checkpoint thất bại (không có điểm chạy tiếp)"
+                    events.append(
+                        role_call_event(
+                            tenant_id=round.tenant_id,
+                            actor="coordinator",
+                            action="budget_exceeded",
+                            payload_hash=payload_hash(
+                                {
+                                    "token_budget_total": round.token_budget_total,
+                                    "tokens_used": used,
+                                    "reserve": exc.reserve,
+                                    "cases_done": list(done),
+                                }
+                            ),
+                            reason=reason,
+                        )
+                    )
+                    raise BudgetExceededError(
+                        outcome=build_outcome(build_run_row("budget_exceeded")),
+                        checkpoint_key=checkpoint_key,
+                    ) from exc
+                trajectories.extend(chunk.trajectories)
+                round_trajectories.extend(chunk.trajectories)
+                insights.extend(chunk.insights)
+                decisions.extend(chunk.decisions)
+                candidate_ids.extend(chunk.candidate_ids)
+                for retired_key in chunk.retired_learned_keys:
+                    for index in range(len(fact_rows) - 1, -1, -1):
+                        row = fact_rows[index]
+                        if (row.scope, row.canonical_key) == retired_key:
+                            fact_rows[index] = replace(row, status=FactStatus.RETIRED.value)
+                            break
+                fact_rows.extend(chunk.fact_rows)
+                fact_closes.extend(chunk.fact_closes)
+                events.extend(chunk.events)
+                duplicates_dropped += chunk.duplicates_dropped
+                tokens_in += chunk.tokens_in
+                tokens_out += chunk.tokens_out
+                done.extend(chunk_cases)
+                if checkpointing:
+                    assert store is not None  # đã từ chối ở đầu hàm
+                    write_checkpoint(store, snapshot(), prefix)
+        if promote:
+            apply_promotion()
+        if current_round >= rounds - 1:
+            break
+        current_round += 1
+        done = []
+        seen_insight_keys = set()
+        round_trajectories = []
+        current_facts, learned_keys = _current_facts(
+            round.facts, fact_rows, fact_closes, tenant_id=round.tenant_id
+        )
     return build_outcome(build_run_row("succeeded"))
+
+
+def run_learning_round(
+    round: LearningRound,
+    *,
+    reflect: ReflectorFn,
+    measures_for: MeasuresFn,
+    candidate_id_for: Callable[[], str],
+) -> RoundOutcome:
+    """Chạy một vòng học: nối sáu vai, trả hàng để ghi `run` + event + fact.
+
+    Thứ tự: khóa phần đo (từ chối trước khi vai nào chạy) → Generator
+    replay → Reflector (tiêm vào) → mỗi insight: Curator → Governor →
+    nếu AUTO_APPROVE thì Applier (scope tenant) hoặc Promoter (scope
+    global) xây hàng fact. Candidate AUTO_APPROVE được ghi
+    `status="approved"` trước khi áp — Governor chỉ ra verdict, không
+    tự đổi trạng thái candidate (xem chuỗi Curator→Governor→Applier).
+
+    `target_scope` ở đây chỉ có thể là `'tenant'`/`'global'`:
+    `to_candidate` đã ánh xạ mọi scope Insight về hai giá trị này,
+    Governor và `model_copy` không đổi `target_scope` — nên nhánh
+    `else` fail-fast cũ (raise khi scope lạ) đã bị xóa vì không còn
+    giá trị nào tới được nó. Đường mới tạo Candidate phải giữ bất
+    biến này (xem `human_decision_to_candidate`, đã chặn scope lạ).
+
+    Khử trùng insight (gói 6S S3, 02/12/2026): insight trùng khóa
+    `(scope, canonical_key)` với insight đã qua Curator trong vòng bị
+    bỏ trước Curator, đếm vào `RoundOutcome.duplicates_dropped`;
+    insight trùng fact đầu vào vẫn qua Curator thành CONFIRM như cũ.
+
+    Một vòng KHÔNG chạy cổng nâng cấp: fact học được giữ `trial` như
+    hành vi trước gói 6S (`promoted_keys` rỗng). Muốn fact học được lên
+    `active` để tầng đo nhìn thấy, dùng `run_learning_rounds`.
+
+    Checkpoint (task 10.3, spec dòng 215): khi `checkpoint_every_n_cases`
+    > 0 thì episode chia thành lô N case; sau mỗi lô ghi một checkpoint
+    (fact, candidate đang chờ, con trỏ case, bộ nhớ đệm) vào
+    `checkpoint_store`. Lô đang chạy mà hỏng thì công việc của lô đó bỏ
+    hết — checkpoint chỉ ghi ở ranh giới lô, nên chạy tiếp từ checkpoint
+    mới nhất là chạy lại đúng lô dở đó, không quyết lại candidate đã
+    quyết. `resume_from` cho sẵn thì bỏ qua các case đã xong, nạp lại
+    trạng thái tích lũy + bộ nhớ đệm rồi chạy tiếp các case còn lại.
+    Checkpoint của chuỗi nhiều vòng (`round_index` ≥ 1) bị từ chối ở
+    đây — chạy tiếp chuỗi bằng `run_learning_rounds`.
+
+    Trần token (task 10.4, spec dòng 217): khi `token_budget_total` > 0
+    thì mỗi lô kiểm trần sau `replay`, trước `reflect` (xem
+    `_check_token_budget`); chạm trần thì ghi checkpoint ở ranh giới lô
+    đã xong, thêm event `budget_exceeded`, dựng `RunRow`
+    `status="budget_exceeded"` rồi raise `BudgetExceededError` mang
+    partial outcome để bên gọi ghi `run` và thoát mã 3. Trần > 0 mà
+    không ghi checkpoint thì vòng bị từ chối từ đầu (validation).
+
+    Chạy lại (task 12.3, spec dòng 191): khi `is_rerun=True` thì hàng
+    `run` mang verdict tái lập (xem `build_run_row`); vòng chạy lại mà
+    không ở trên phần đo (`on_test_split=False`) thì bị từ chối từ đầu.
+    """
+    return _run_learning_chain(
+        round,
+        rounds=1,
+        promote=False,
+        reflect=reflect,
+        measures_for=measures_for,
+        candidate_id_for=candidate_id_for,
+    )
+
+
+def run_learning_rounds(
+    round: LearningRound,
+    *,
+    rounds: int,
+    reflect: ReflectorFn,
+    measures_for: MeasuresFn,
+    candidate_id_for: Callable[[], str],
+) -> RoundOutcome:
+    """Chạy chuỗi `rounds` vòng học có nâng cấp trial → active (gói 6S S1).
+
+    Mỗi vòng chạy đúng logic một vòng của `run_learning_round` trên cùng
+    phần học (mọi case của `round.episode_rows`), với facts cố định
+    trong vòng. Cuối mỗi vòng, cổng nâng cấp của Governor
+    (`evaluate_promotions`) xét toàn bộ fact trial tích lũy — vòng này
+    cộng các vòng trước chưa nâng — bằng trajectory của vòng vừa xong:
+    fact qua cổng (bằng chứng đuôi thời gian + hậu nghiệm Beta, ngưỡng
+    trong `RuleTable.policy`) đổi `status` thành `active` trong
+    `fact_rows` tích lũy, khóa vào `RoundOutcome.promoted_keys` (tích
+    lũy toàn chuỗi), và một event governor `promote_trial_facts` ghi số
+    đo từng khóa. Fact `active` mới là fact tầng đo (`compute_metrics`)
+    nhìn thấy — đây là bước trước gói 6S còn thiếu khiến fact học được
+    vô hình với chỉ số.
+
+    Vòng sau nhận facts = fact đầu vào còn hiệu lực + fact đã nâng
+    (`active`) + fact trial còn lại, dạng `FactRead` (xem
+    `_current_facts`); Reflector/Curator của vòng sau nhìn thấy tri
+    thức đã học. Insight trùng khóa trong một vòng bị bỏ trước Curator
+    (S3, `duplicates_dropped` tích lũy toàn chuỗi); tập khóa đã thấy
+    đặt lại đầu mỗi vòng nên vòng sau đề xuất lại luật cũ thì qua
+    Curator thành CONFIRM. RETIRE/CONTRADICT đã duyệt lên fact học được
+    ở vòng trước đánh dấu hàng fact đó `retired` (không phát
+    `FactClose` — fact chưa ghi DB); lên fact đầu vào vẫn đóng bằng
+    `FactClose` như cũ.
+
+    Trần token áp cho TOÀN CHUỖI: token tích lũy qua các vòng, điểm
+    kiểm và nhánh chạm trần như một vòng (checkpoint ở ranh giới lô đã
+    xong mang `round_index` của vòng đang chạy). Checkpoint ghi thêm
+    vòng hiện tại + facts đầu vòng + khóa đã nâng/đã thấy, nên resume
+    giữa vòng sau chạy tiếp đúng vòng đó, không quyết lại candidate
+    vòng trước; resume từ checkpoint ở cuối một vòng thì chạy cổng
+    nâng cấp của vòng đó (xác định, tính lại được) rồi đi tiếp. Một
+    `run` duy nhất cho cả chuỗi. `rounds=1` chạy một vòng kèm nâng
+    cấp cuối vòng.
+    """
+    return _run_learning_chain(
+        round,
+        rounds=rounds,
+        promote=True,
+        reflect=reflect,
+        measures_for=measures_for,
+        candidate_id_for=candidate_id_for,
+    )

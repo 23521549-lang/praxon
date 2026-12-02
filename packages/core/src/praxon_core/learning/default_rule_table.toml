@@ -9,6 +9,9 @@ promote_probability = 0.95
 retire_probability = 0.05
 prior_strength_default = 2
 min_matching_cases = 30
+promote_tail_fraction = 0.2
+promote_tail_min_trials = 5
+promote_tail_min_confidence = 0.9
 
 [[rules]]
 id = 1

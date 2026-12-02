@@ -953,8 +953,9 @@ def _reflector_khong_usage(calls: list[str]) -> ReflectorFn:
 
 
 def test_budget_du_cho_lo_1_khong_du_cho_lo_2(tmp_path):
-    # Trần 15, dự trữ 10/lần gọi: lô 1 qua (0 + 10 <= 15), lô 2 chạm
-    # (6 + 10 > 15) — không lệnh gọi nào của lô 2 được phát ra.
+    # Trần 25, dự trữ 10/lần gọi, tối đa 2 lần gọi/lô (S5b) nên dự
+    # trữ một lô = 20: lô 1 qua (0 + 20 <= 25), lô 2 chạm
+    # (6 + 20 > 25) — không lệnh gọi nào của lô 2 được phát ra.
     store = LocalCheckpointStore(tmp_path / "ckp")
     seen: list[str] = []
     with pytest.raises(BudgetExceededError) as exc_info:
@@ -962,7 +963,7 @@ def test_budget_du_cho_lo_1_khong_du_cho_lo_2(tmp_path):
             _round_cases(
                 checkpoint_every_n_cases=2,
                 checkpoint_store=store,
-                token_budget_total=15,
+                token_budget_total=25,
                 token_budget_reserve_per_call=10,
             ),
             reflect=_reflect_by_trajectory(seen=seen),
@@ -991,17 +992,18 @@ def test_budget_du_cho_lo_1_khong_du_cho_lo_2(tmp_path):
     budget_events = [e for e in outcome.events if e.action == "budget_exceeded"]
     assert len(budget_events) == 1
     assert budget_events[0].actor == "coordinator"
-    assert "15" in (budget_events[0].reason or "")
+    assert "25" in (budget_events[0].reason or "")
     assert "000002.json" in (budget_events[0].reason or "")
 
 
 def test_budget_ranh_gioi_bang_tran_thi_qua(tmp_path):
-    # Đã dùng + dự trữ == trần thì qua (chỉ > trần mới chạm).
+    # Đã dùng + dự trữ == trần thì qua (chỉ > trần mới chạm). Dự trữ
+    # một lô = 2 lần gọi (S5b) x 10 = 20; lô 2: 6 + 20 == 26.
     outcome = run_learning_round(
         _round_cases(
             checkpoint_every_n_cases=2,
             checkpoint_store=LocalCheckpointStore(tmp_path / "ckp"),
-            token_budget_total=16,
+            token_budget_total=26,
             token_budget_reserve_per_call=10,
         ),
         reflect=_reflect_by_trajectory(),
@@ -1061,7 +1063,7 @@ def test_usage_none_tinh_phi_bang_du_tru(tmp_path):
             _round_cases(
                 checkpoint_every_n_cases=2,
                 checkpoint_store=store,
-                token_budget_total=15,
+                token_budget_total=25,
                 token_budget_reserve_per_call=10,
             ),
             reflect=_reflector_khong_usage(calls),
@@ -1069,9 +1071,9 @@ def test_usage_none_tinh_phi_bang_du_tru(tmp_path):
             candidate_id_for=_candidate_ids(),
         )
     error = exc_info.value
-    # Lô 1: 0 token báo về → tính phí 1 lần gọi nhân 10 = 10; lô 2:
-    # 10 + 10 > 15 nên chạm. Reflector chỉ gọi đúng 1 lần (lô 1).
-    assert (error.outcome.run_row.tokens_in, error.outcome.run_row.tokens_out) == (10, 0)
+    # Lô 1: 0 token báo về → tính phí dự trữ lô = 2 lần gọi (S5b) nhân
+    # 10 = 20; lô 2: 20 + 20 > 25 nên chạm. Reflector chỉ gọi lô 1.
+    assert (error.outcome.run_row.tokens_in, error.outcome.run_row.tokens_out) == (20, 0)
     assert calls == ["c1", "c2"]
 
 

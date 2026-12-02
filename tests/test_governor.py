@@ -9,7 +9,8 @@ import pytest
 from pydantic import ValidationError
 
 from praxon_core.learning.candidate import Candidate, DecisionVerdict, FactStatus
-from praxon_core.learning.governor import _compare, decide
+from praxon_core.learning.generator import Trajectory
+from praxon_core.learning.governor import TrialFact, _compare, decide, evaluate_promotions
 from praxon_core.learning.measures import Measures
 from praxon_core.learning.rules import RuleTable, default_rule_table, load_rule_table
 
@@ -569,3 +570,139 @@ def test_luat_dau_khop_thang_luat_sau_khong_duoc_xet():
         _measures(has_direct_conflict=True, is_scope_promotion=True),
     )
     assert result.decision.rule_id == 1
+
+
+# --- Cổng nâng cấp trial → active (gói 6S S1+S2) ---
+
+
+def _trajectory(case_id: str, activities: tuple[str, ...], **attributes: object) -> Trajectory:
+    from uuid import UUID
+
+    episode_id = UUID("22222222-2222-2222-2222-222222222222")
+    return Trajectory(
+        tenant_id="acme",
+        case_id=case_id,
+        activities=activities,
+        attributes=dict(attributes),
+        episode_ids=tuple(episode_id for _ in activities),
+    )
+
+
+def _trial_fact(**overrides: object) -> TrialFact:
+    data: dict[str, Any] = {
+        "scope": "tenant",
+        "canonical_key": "response(A, B)",
+        "template": "response",
+        "activation": "A",
+        "target": "B",
+        "condition": None,
+    }
+    data.update(overrides)
+    return TrialFact(**data)
+
+
+def test_chinh_sach_nang_cap_mac_dinh_va_toml_cu_van_nap_duoc(tmp_path):
+    # TOML viết trước gói 6S (thiếu ba trường nâng cấp) vẫn nạp được nhờ
+    # mặc định; bảng mặc định khai tường minh cùng giá trị.
+    table = _load_table(
+        tmp_path,
+        _POLICY
+        + """
+[[rules]]
+id = 1
+applies_to = "thử"
+verdict = "wait"
+[rules.condition]
+kind = "all"
+children = []
+""",
+    )
+    assert table.policy.promote_tail_fraction == 0.2
+    assert table.policy.promote_tail_min_trials == 5
+    assert table.policy.promote_tail_min_confidence == 0.9
+    default = default_rule_table()
+    assert default.policy.promote_tail_fraction == 0.2
+    assert default.policy.promote_tail_min_trials == 5
+    assert default.policy.promote_tail_min_confidence == 0.9
+
+
+def test_cong_nang_cap_luat_manh_o_duoi_duoc_nang():
+    trajectories = [_trajectory(f"c{i}", ("A", "B")) for i in range(50)]
+    result = evaluate_promotions([_trial_fact()], trajectories, default_rule_table())
+    assert result.promoted_keys == (("tenant", "response(A, B)"),)
+    measure = result.measures[0]
+    assert (measure.tail_successes, measure.tail_trials) == (10, 10)
+    assert measure.tail_confidence == 1.0
+    assert (measure.successes, measure.trials) == (50, 50)
+    assert measure.posterior_probability >= 0.95
+    assert measure.promoted
+
+
+def test_cong_nang_cap_manh_o_dau_yeu_o_duoi_khong_duoc_nang():
+    # 40 case đầu luật đúng, 10 case đuôi (20% cuối) chỉ 5 đúng: hậu
+    # nghiệm toàn phần vẫn cao nhưng validation đuôi chặn lại.
+    trajectories = [_trajectory(f"c{i}", ("A", "B")) for i in range(40)]
+    trajectories += [_trajectory(f"c{i}", ("A", "B")) for i in range(40, 45)]
+    trajectories += [_trajectory(f"c{i}", ("A", "C")) for i in range(45, 50)]
+    result = evaluate_promotions([_trial_fact()], trajectories, default_rule_table())
+    assert result.promoted_keys == ()
+    measure = result.measures[0]
+    assert (measure.tail_successes, measure.tail_trials) == (5, 10)
+    assert measure.tail_confidence == 0.5
+    assert measure.posterior_probability >= 0.95
+    assert not measure.promoted
+
+
+def test_cong_nang_cap_duoi_thieu_lan_thu_khong_duoc_nang():
+    # Đuôi chỉ có 2 case kích hoạt luật (< 5 lần thử tối thiểu).
+    trajectories = [_trajectory(f"c{i}", ("A", "B")) for i in range(8)]
+    trajectories += [_trajectory("c8", ("A", "B")), _trajectory("c9", ("A", "B"))]
+    result = evaluate_promotions([_trial_fact()], trajectories, default_rule_table())
+    assert result.promoted_keys == ()
+    assert result.measures[0].tail_trials == 2
+
+
+def test_cong_nang_cap_giu_dong_cuoi_theo_khoa():
+    trajectories = [_trajectory(f"c{i}", ("A", "B")) for i in range(50)]
+    valid = _trial_fact()
+    broken_last = _trial_fact(activation=None)
+    result = evaluate_promotions([valid, broken_last], trajectories, default_rule_table())
+    # Cùng (scope, canonical_key): dòng cuối thắng — dòng cuối thiếu
+    # hoạt động nên không có bằng chứng, không được nâng.
+    assert result.promoted_keys == ()
+    assert len(result.measures) == 1
+    assert result.measures[0].trials == 0
+
+
+def test_cong_nang_cap_khac_pham_vi_la_hai_fact():
+    trajectories = [_trajectory(f"c{i}", ("A", "B")) for i in range(50)]
+    result = evaluate_promotions(
+        [_trial_fact(), _trial_fact(scope="global")],
+        trajectories,
+        default_rule_table(),
+    )
+    assert result.promoted_keys == (
+        ("tenant", "response(A, B)"),
+        ("global", "response(A, B)"),
+    )
+    assert len(result.measures) == 2
+
+
+def test_cong_nang_cap_mau_phu_dinh_khong_duoc_nang():
+    trajectories = [_trajectory(f"c{i}", ("A", "C")) for i in range(50)]
+    fact = _trial_fact(canonical_key="not_response(A, B)", template="not_response")
+    result = evaluate_promotions([fact], trajectories, default_rule_table())
+    assert result.promoted_keys == ()
+    assert result.measures[0].trials == 0
+
+
+def test_cong_nang_cap_dieu_kien_chi_dem_case_khop():
+    trajectories = [_trajectory(f"c{i}", ("A", "B"), loai="x") for i in range(40)]
+    trajectories += [_trajectory(f"c{i}", ("A", "C"), loai="y") for i in range(40, 50)]
+    fact = _trial_fact(canonical_key="response(A, B, loai = x)", condition="loai = x")
+    result = evaluate_promotions([fact], trajectories, default_rule_table())
+    # Đuôi thời gian toàn case loai=y nên không case nào khớp điều kiện
+    # ở đuôi: không đủ lần thử ở đuôi, không được nâng.
+    assert result.promoted_keys == ()
+    assert result.measures[0].tail_trials == 0
+    assert result.measures[0].trials == 40

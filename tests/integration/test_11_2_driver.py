@@ -24,6 +24,7 @@ from tools.kaggle.driver_11_2 import (
     make_role_connect,
     max_reflector_calls,
     run_model_round,
+    write_round_to_db,
 )
 from tools.kaggle.report_11_2 import (
     cross_check_runs,
@@ -41,8 +42,18 @@ from praxon_core.eval.ground_truth import (
     ground_truth_from_generator,
 )
 from praxon_core.eval.report import SYNTHETIC_SEED, split_generated_traces
-from praxon_core.learning.coordinator import compute_config_hash, merge_data_hash
+from praxon_core.learning.applier import apply_candidate
+from praxon_core.learning.coordinator import (
+    RoundOutcome,
+    compute_config_hash,
+    merge_data_hash,
+)
+from praxon_core.learning.curator import Insight, InsightSource, curate, to_candidate
+from praxon_core.learning.governor import decide
+from praxon_core.learning.measures import Measures
 from praxon_core.learning.reflector import Reflector
+from praxon_core.learning.rules import default_rule_table
+from praxon_core.repositories.runs import RunRow
 from praxon_core.settings import Settings
 from praxon_core.synthetic.generator import (
     BASE_ORDER,
@@ -110,9 +121,10 @@ class _FakeModel:
 class _SameRuleModel:
     """Model giả luôn trả cùng một luật đã qua ngưỡng duyệt (step_01->step_02).
 
-    Mọi lô đều sinh insight cùng canonical_key nên vòng học tạo nhiều
-    fact_rows trùng khóa — đường đóng trùng khóa BĐ5 khi ghi DB phải
-    chạy thật (m1 BPIC 01/12: 120 cặp trùng trong 1.244 fact_rows).
+    Mọi lô đều sinh insight cùng canonical_key: trước gói 6S S3 vòng học
+    tạo nhiều fact_rows trùng khóa; từ S3 coordinator khử trùng chéo
+    chunk nên chỉ còn một candidate (đường đóng trùng khóa khi ghi DB
+    được kiểm riêng bằng outcome dựng trực tiếp).
     """
 
     def complete(
@@ -365,15 +377,20 @@ def test_bao_cao_that_bai_khi_ban_do_bi_gia_mao(tmp_path: Path, pg: None) -> Non
 def test_fact_trung_khoa_trong_cung_vong_dong_bang_thoi_diem_ghi(
     tmp_path: Path, pg: None
 ) -> None:
-    """Fact trùng khóa trong cùng vòng: đóng cũ bằng thời điểm ghi, không lỗi range.
+    """Fact trùng khóa khi ghi DB: đóng cũ bằng thời điểm ghi, không lỗi range.
 
     Tái hiện sự cố m1 BPIC 01/12/2026: `retired_at` lấy lúc bắt đầu vòng
     học đóng fact vừa insert trong cùng giao dịch ghi (cận dưới
     `known_during` là lúc ghi) nên Postgres ném "range lower bound must
     be less than or equal to range upper bound", giao dịch fact rollback
-    và driver thoát trước khi ghi manifest. Model giả trả cùng một luật
-    ở mọi lô + checkpoint mỗi 20 case nên vòng sinh nhiều fact_rows
-    trùng khóa qua nhiều lô.
+    và driver thoát trước khi ghi manifest.
+
+    Từ gói 6S S3 (02/12/2026), coordinator khử trùng insight chéo chunk
+    nên vòng học không còn tự sinh fact_rows trùng khóa nữa — phần 1
+    kiểm đúng hành vi mới đó (một candidate, một fact). Đường đóng
+    trùng khóa của driver vẫn phải đúng cho outcome còn fact trùng khóa
+    (vd checkpoint viết trước S3): phần 2 dựng outcome trùng khóa trực
+    tiếp và ghi qua `write_round_to_db`, giữ nguyên hồi quy FIX 5.
     """
     tenant = _acme_round_data()
     settings = _settings(checkpoint_every_n_cases=20)
@@ -391,7 +408,40 @@ def test_fact_trung_khoa_trong_cung_vong_dong_bang_thoi_diem_ghi(
     )
     assert entry["status"] == "succeeded"
     candidate_ids = set(entry["candidate_map"].values())
-    assert len(candidate_ids) >= 2, "cần ít nhất 2 candidate trùng khóa để va chạm"
+    assert len(candidate_ids) == 1, "S3: insight trùng chéo chunk chỉ còn một candidate"
+    with as_role("acme__reader") as conn:
+        rows = conn.execute(
+            "SELECT status, candidate_id FROM fact WHERE tenant_id = 'acme' "
+            "AND canonical_key = 'response(step_01, step_02)'"
+        ).fetchall()
+    round_rows = [row for row in rows if row[1] is not None and str(row[1]) in candidate_ids]
+    assert [row[0] for row in round_rows] == ["trial"]
+
+    # Phần 2: outcome còn hai fact_rows trùng khóa (như checkpoint trước
+    # S3) ghi qua driver — đóng cũ bằng now() của giao dịch ghi.
+    connect = make_role_connect(
+        base_dsn=ADMIN_DSN,
+        tenant_password=TENANT_PASSWORD,
+        promoter_password=PROMOTER_PASSWORD,
+    )
+    result = write_round_to_db(
+        outcome=_duplicate_key_outcome(),
+        run_row=RunRow(
+            tenant_id="acme",
+            seed=SEED,
+            model_id="model-gia",
+            model_revision="rev-gia",
+            code_commit=CODE_COMMIT,
+            config_hash=compute_config_hash(settings),
+            data_hash=tenant.data_hash,
+            status="succeeded",
+        ),
+        tenant_id="acme",
+        connect=connect,
+    )
+    assert result["collisions_closed"] >= 1
+    duplicate_candidate_ids = set(result["candidate_map"].values())
+    assert len(duplicate_candidate_ids) == 2
     with as_role("acme__reader") as conn:
         rows = conn.execute(
             "SELECT status, candidate_id, isempty(known_during), "
@@ -399,9 +449,11 @@ def test_fact_trung_khoa_trong_cung_vong_dong_bang_thoi_diem_ghi(
             "FROM fact WHERE tenant_id = 'acme' "
             "AND canonical_key = 'response(step_01, step_02)'"
         ).fetchall()
-    round_rows = [row for row in rows if row[1] is not None and str(row[1]) in candidate_ids]
-    active = [row for row in round_rows if row[0] == "trial"]
-    retired = [row for row in round_rows if row[0] == "retired"]
+    duplicate_rows = [
+        row for row in rows if row[1] is not None and str(row[1]) in duplicate_candidate_ids
+    ]
+    active = [row for row in duplicate_rows if row[0] == "trial"]
+    retired = [row for row in duplicate_rows if row[0] == "retired"]
     assert len(active) == 1, "đúng một fact trùng khóa còn hiệu lực (mới nhất thắng)"
     assert retired, "fact trùng khóa cũ phải bị đóng trong cùng giao dịch ghi"
     active_lower = active[0][3]
@@ -411,6 +463,61 @@ def test_fact_trung_khoa_trong_cung_vong_dong_bang_thoi_diem_ghi(
         # Cả hai đều không chồng lấn fact còn hiệu lực (BĐ5).
         assert is_empty or (upper is not None and upper <= active_lower)
         assert lower is None or lower <= active_lower
+
+
+def _duplicate_key_outcome() -> RoundOutcome:
+    """Outcome có hai fact_rows trùng khóa, như vòng học trước gói 6S S3."""
+    insight = Insight(
+        template="response",
+        activation="step_01",
+        target="step_02",
+        condition=None,
+        evidence_episode_ids=["22222222-2222-2222-2222-222222222222"],
+        source=InsightSource.TRACE,
+        scope="tenant",
+    )
+    candidate = to_candidate(curate(insight, [])[0], valid_start=SYNTHETIC_ORIGIN)
+    measures = Measures(
+        has_direct_conflict=False,
+        schema_valid=True,
+        from_trace=True,
+        wilson_lower=0.99,
+        beta_prob=0.5,
+        is_scope_promotion=False,
+        from_global=False,
+        has_condition=False,
+        matching_cases=0,
+        fact_status=None,
+        is_new=True,
+        human_early_activate=False,
+        has_rubric_clause=False,
+    )
+    decisions = []
+    fact_rows = []
+    for logical_id in ("candidate-0", "candidate-1"):
+        result = decide(candidate, default_rule_table(), measures)
+        decisions.append(result)
+        approved = result.candidate.model_copy(update={"status": "approved"})
+        fact_rows.append(apply_candidate(approved, candidate_id=logical_id, tenant_id="acme"))
+    return RoundOutcome(
+        trajectories=(),
+        insights=(insight, insight),
+        decisions=tuple(decisions),
+        candidate_ids=("candidate-0", "candidate-1"),
+        fact_rows=tuple(fact_rows),
+        fact_closes=(),
+        events=(),
+        run_row=RunRow(
+            tenant_id="acme",
+            seed=SEED,
+            model_id="model-gia",
+            model_revision="rev-gia",
+            code_commit=CODE_COMMIT,
+            config_hash="c" * 64,
+            data_hash="d" * 64,
+            status="succeeded",
+        ),
+    )
 
 
 def test_chay_tiep_tu_checkpoint_hoan_thanh_khong_goi_mo_hinh(tmp_path: Path, pg: None) -> None:
@@ -498,8 +605,14 @@ def test_chay_tiep_dang_do_sau_cham_tran_khong_trung_id_candidate(
     assert counting.calls > 0
     candidate_ids = list(resumed["candidate_map"])
     assert len(candidate_ids) == len(set(candidate_ids))
-    expected_calls = max_reflector_calls(
-        n_trajectories=len(tenant.tenant_data.train_traces),
-        batch_size=settings.reflector_batch_size,
+    # Mô hình giả trả luật response ngay lượt chính nên lượt response
+    # riêng (S5b) không chạy: số lần gọi thật = số lô, bằng một nửa
+    # chặn trên của max_reflector_calls.
+    expected_calls = (
+        max_reflector_calls(
+            n_trajectories=len(tenant.tenant_data.train_traces),
+            batch_size=settings.reflector_batch_size,
+        )
+        // 2
     )
     assert resumed["tokens_in"] + resumed["tokens_out"] == expected_calls * 6
