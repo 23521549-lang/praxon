@@ -112,7 +112,11 @@ from praxon_core.learning.candidate import (
     DecisionVerdict,
     FactStatus,
 )
-from praxon_core.learning.checkpoint import CheckpointStore
+from praxon_core.learning.checkpoint import (
+    CheckpointStore,
+    checkpoint_prefix,
+    read_latest_checkpoint,
+)
 from praxon_core.learning.coordinator import (
     BudgetExceededError,
     LearningRound,
@@ -603,9 +607,14 @@ def build_measures_for(
     return measures_for
 
 
-def make_candidate_id_for() -> Callable[[], str]:
-    """Bộ đếm `candidate-{n}` từ 0 mỗi vòng (cùng lược đồ 11.3 dùng)."""
-    counter = itertools.count()
+def make_candidate_id_for(start: int = 0) -> Callable[[], str]:
+    """Bộ đếm `candidate-{n}` từ `start` (cùng lược đồ 11.3 dùng).
+
+    Vòng chạy tiếp từ checkpoint truyền `start` bằng số candidate đã
+    quyết trong checkpoint: bộ đếm từ 0 sẽ sinh lại id logic đã có,
+    làm `candidate_map` khi ghi DB trỏ fact vào sai hàng candidate.
+    """
+    counter = itertools.count(start)
     return lambda: f"candidate-{next(counter)}"
 
 
@@ -802,7 +811,6 @@ def write_round_to_db(
     outcome: RoundOutcome,
     run_row: RunRow,
     tenant_id: str,
-    retired_at: datetime,
     connect: RoleConnect,
 ) -> dict[str, Any]:
     """Ghi `run` + event + candidate + fact của một vòng xuống DB.
@@ -813,7 +821,24 @@ def write_round_to_db(
     của mình nguyên tử, theo đúng thứ tự phụ thuộc):
     coordinator ghi `run` + event; curator ghi candidate rồi governor
     duyệt; applier (tenant) / promoter (global) ghi fact. Fact trùng
-    khóa với fact vòng trước thì đóng cũ rồi mới thêm (BĐ5).
+    khóa với fact đã có thì đóng cũ rồi mới thêm (BĐ5).
+
+    Đóng trùng khóa dùng `now()` của chính giao dịch ghi (mốc bắt đầu
+    giao dịch), không dùng thời điểm bắt đầu vòng học: fact sắp insert
+    có `lower(known_during)` là đầu giao dịch (mặc định DB
+    `tstzrange(now(), NULL)`), nên fact cũ phải đóng đúng tại mốc đó
+    để hai khoảng `known_during` kề nhau mà không chồng lấn (ràng
+    buộc loại trừ BĐ5 `fact_no_overlap`). Mốc quá khứ (đầu vòng học,
+    giờ Python trước giao dịch) vi phạm tiền điều kiện của `FactClose`
+    (retired_at phải sau lúc INSERT) và Postgres ném lỗi range — sự cố
+    m1 BPIC 01/12/2026 (120 cặp trùng khóa trong 1.244 fact_rows);
+    mốc muộn hơn đầu giao dịch (`clock_timestamp()`) lại chồng lấn
+    khoảng của fact mới. Fact vừa insert trong cùng giao dịch đóng
+    tại `now()` cho khoảng rỗng: nó bị thay thế ngay trong cùng lần
+    ghi nguyên tử nên chưa từng được tin ở thời điểm commit nào. Lệnh
+    đóng của vòng (`fact_closes`, RETIRE/CONTRADICT trên fact đầu vào)
+    giữ nguyên `retired_at` của coordinator vì fact đích đã tồn tại từ
+    trước vòng.
 
     `run_row` đã mang `wall_time` đo thật (người gọi ghi đè sau vòng).
     Trả bản ghi: `run_id`, ánh xạ id logic `candidate-{n}` -> UUID hàng
@@ -854,9 +879,22 @@ def write_round_to_db(
         if not rows:
             continue
         with connect(role) as conn:
+            # Mốc đóng trùng khóa là now() của chính giao dịch ghi (mốc
+            # bắt đầu giao dịch, cũng là lower(known_during) của fact
+            # sắp insert theo mặc định DB): fact cũ đóng tại mốc này thì
+            # known_during của nó kết thúc đúng lúc fact mới bắt đầu —
+            # không chồng lấn (ràng buộc loại trừ BĐ5 fact_no_overlap).
+            # Fact vừa insert trong cùng giao dịch có lower = now() nên
+            # đóng tại now() cho khoảng rỗng (chưa từng được tin ở bất
+            # kỳ thời điểm commit nào — đúng ngữ nghĩa ghi nguyên tử).
+            # Mốc sớm hơn (đầu vòng học, giờ Python trước giao dịch) gây
+            # lỗi range; mốc muộn hơn (clock_timestamp) gây chồng lấn.
+            row = conn.execute("SELECT now()").fetchone()
+            assert row is not None
+            collision_retired_at: datetime = row[0]
             for fact_row in rows:
                 collisions_closed += _close_colliding_facts(
-                    conn, fact_row=fact_row, retired_at=retired_at
+                    conn, fact_row=fact_row, retired_at=collision_retired_at
                 )
                 db_id = candidate_map.get(fact_row.candidate_id or "")
                 if db_id is None:
@@ -942,6 +980,27 @@ def append_manifest_entry(path: Path, entry: dict[str, Any]) -> None:
     with tmp_path.open("w", encoding="utf-8") as handle:
         handle.write(text)
     tmp_path.replace(path)
+
+
+#: Trạng thái mục bản đồ đã kết thúc: chạy lại driver thì bỏ qua vòng
+#: đó. `failed` không nằm trong tập này — vòng lỗi mô hình được chạy
+#: lại sau khi sửa nguyên nhân.
+TERMINAL_ENTRY_STATUSES = frozenset({"succeeded", "budget_exceeded", "in_memory"})
+
+
+def completed_entry_keys(
+    entries: Sequence[Mapping[str, Any]],
+) -> set[tuple[str, str, str]]:
+    """Khóa (điều kiện, nguồn, tenant) của các mục bản đồ đã kết thúc.
+
+    Driver chạy lại bỏ qua các vòng này thay vì chạy lại từ đầu và ghi
+    mục trùng vào bản đồ; vòng `failed` không bị bỏ qua.
+    """
+    return {
+        (str(entry["condition"]), str(entry["source"]), str(entry["tenant_id"]))
+        for entry in entries
+        if entry.get("status") in TERMINAL_ENTRY_STATUSES
+    }
 
 
 def load_wabo_rules(path: Path) -> tuple[Rule, ...]:
@@ -1113,6 +1172,7 @@ def run_model_round(
     store: CheckpointStore,
     connect: RoleConnect,
     n_draws: int,
+    carried_wall_time: float = 0.0,
 ) -> dict[str, Any]:
     """Chạy một vòng học có mô hình: round -> DB -> chỉ số -> mục bản đồ.
 
@@ -1124,6 +1184,17 @@ def run_model_round(
     `wall_time` đo sau vòng rồi ghi đè vào hàng `run` trước khi insert
     (coordinator xây hàng `run` từ `round.wall_time` nên không đo trước
     được; 0.0 lúc dựng round chỉ là chỗ giữ).
+
+    Chạy tiếp (task 10.3): có checkpoint của đúng vòng này trong store
+    (tiền tố tenant+seed+hash cấu hình+hash dữ liệu) thì nạp làm
+    `resume_from` — coordinator kiểm tra chặt tính khớp và từ chối
+    checkpoint lạ bằng lỗi rõ ràng (không đoán, không chạy tiếp lặng
+    lẽ). Vòng đã xong mọi case trong checkpoint thì chạy tiếp phát lại
+    0 lô: outcome là trạng thái checkpoint nguyên vẹn, chỉ còn ghi DB
+    + chỉ số + bản đồ. `carried_wall_time` (thời gian vòng của lượt
+    chạy trước khi gián đoạn, do người vận hành truyền) chỉ cộng vào
+    `wall_time` khi thật sự chạy tiếp từ checkpoint; mục bản đồ ghi rõ
+    cả hai việc này trong `note`.
     """
     rule_table = default_rule_table()
     policy = rule_table.policy
@@ -1134,6 +1205,23 @@ def run_model_round(
     )
     retired_at = datetime.now(UTC)
     cache = ResponseCache()
+    checkpoint = None
+    if ceiling > 0:
+        checkpoint = read_latest_checkpoint(
+            store,
+            checkpoint_prefix(
+                tenant_id=tenant.tenant_id,
+                seed=seed,
+                config_hash=config_hash,
+                data_hash=tenant.data_hash,
+            ),
+        )
+    carried = carried_wall_time if checkpoint is not None else 0.0
+    resume_note = ""
+    if checkpoint is not None:
+        resume_note = f"; chạy tiếp từ checkpoint {len(checkpoint.cases_done)} case"
+        if carried > 0:
+            resume_note += f" (wall_time gồm {carried:.1f}s của lượt trước)"
     learning_round = LearningRound(
         tenant_id=tenant.tenant_id,
         episode_rows=tenant.episode_rows,
@@ -1152,7 +1240,7 @@ def run_model_round(
         on_test_split=False,
         checkpoint_every_n_cases=(settings.checkpoint_every_n_cases if ceiling > 0 else 0),
         checkpoint_store=store if ceiling > 0 else None,
-        resume_from=None,
+        resume_from=checkpoint,
         cache=cache,
         token_budget_total=ceiling,
         token_budget_reserve_per_call=settings.token_budget_reserve_per_call,
@@ -1165,7 +1253,9 @@ def run_model_round(
             learning_round,
             reflect=reflector.reflect,
             measures_for=measures_for,
-            candidate_id_for=make_candidate_id_for(),
+            candidate_id_for=make_candidate_id_for(
+                start=len(checkpoint.candidate_ids) if checkpoint is not None else 0
+            ),
         )
         status = "succeeded"
         error_note = ""
@@ -1174,7 +1264,7 @@ def run_model_round(
         status = "budget_exceeded"
         error_note = f"chạm trần token {ceiling}"
     except (ModelCallError, ReflectorBatchError) as exc:
-        wall_time = time.monotonic() - started
+        wall_time = time.monotonic() - started + carried
         failed_row = RunRow(
             tenant_id=tenant.tenant_id,
             seed=seed,
@@ -1219,15 +1309,14 @@ def run_model_round(
             document_base=None,
             wabo_rule_count=0,
             cache_hits=0,
-            note=f"lỗi mô hình: {exc}",
+            note=f"lỗi mô hình: {exc}{resume_note}",
         )
-    wall_time = time.monotonic() - started
+    wall_time = time.monotonic() - started + carried
     run_row = replace(outcome.run_row, wall_time=wall_time)
     db_result = write_round_to_db(
         outcome=outcome,
         run_row=run_row,
         tenant_id=tenant.tenant_id,
-        retired_at=retired_at,
         connect=connect,
     )
     measured = measured_fact_set(input_facts=facts, outcome=outcome)
@@ -1249,6 +1338,7 @@ def run_model_round(
         )
         if ratio > CEILING_USED_WARNING_RATIO and status == "succeeded":
             note += " — CẢNH BÁO: đã dùng quá 70% trần, xem lại hệ số trần (A.4)"
+    note += resume_note
     return _build_entry(
         condition=condition,
         tenant=tenant,
@@ -1420,6 +1510,14 @@ def main(argv: list[str] | None = None) -> int:
         help="hệ số an toàn cho công thức trần (mặc định 1,5)",
     )
     parser.add_argument(
+        "--carried-wall-time",
+        type=float,
+        default=0.0,
+        help="wall_time (giây) của lượt chạy trước khi gián đoạn, cộng vào "
+        "vòng chạy tiếp từ checkpoint (mặc định 0; chỉ áp dụng khi vòng "
+        "thật sự chạy tiếp)",
+    )
+    parser.add_argument(
         "--checkpoint-dir",
         type=Path,
         default=Path("checkpoints"),
@@ -1452,6 +1550,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.ceiling_factor <= 0.0:
         print(f"--ceiling-factor phải dương, nhận {args.ceiling_factor}", file=sys.stderr)
+        return 2
+    if args.carried_wall_time < 0.0:
+        print(
+            f"--carried-wall-time không được âm, nhận {args.carried_wall_time}",
+            file=sys.stderr,
+        )
         return 2
     try:
         settings = load_settings(args.config)
@@ -1535,14 +1639,26 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    entries: list[dict[str, Any]] = []
+    # Bản đồ đã có từ lượt chạy trước: vòng đã kết thúc thì bỏ qua (không
+    # chạy lại, không ghi mục trùng); mục cũ vẫn nằm trong `entries` để
+    # chọn nền Tài liệu theo F1 và tổng giờ tường tính cả các lượt trước.
+    entries: list[dict[str, Any]] = list(load_manifest(args.manifest)["entries"])
+    done_keys = completed_entry_keys(entries)
     model_rounds_run = 0
-    exit_code = 0
+    # Vòng chạm trần ở lượt trước vẫn là chạm trần: mã thoát 3 giữ nguyên
+    # dù lượt này bỏ qua vòng đó.
+    exit_code = 3 if any(entry.get("status") == "budget_exceeded" for entry in entries) else 0
     for condition in conditions:
         for source in sources:
             tenants = round_data[source]
             sets = fact_sets[source]
             for tenant in tenants:
+                if (condition, source, tenant.tenant_id) in done_keys:
+                    print(
+                        f"bỏ qua {condition}/{source}/{tenant.tenant_id}: "
+                        "đã kết thúc trong bản đồ"
+                    )
+                    continue
                 if condition in IN_MEMORY_CONDITIONS:
                     facts = tuple(
                         eval_fact_to_fact_read(fact)
@@ -1608,6 +1724,7 @@ def main(argv: list[str] | None = None) -> int:
                     store=store,
                     connect=connect,
                     n_draws=settings.bootstrap_draws,
+                    carried_wall_time=args.carried_wall_time,
                 )
                 entry["document_base"] = doc_base
                 entry["wabo_rules"] = wabo_count
@@ -1625,7 +1742,7 @@ def main(argv: list[str] | None = None) -> int:
                     exit_code = 3
     total_hours = sum(entry["wall_time"] for entry in entries) / 3600.0
     print(
-        f"xong: {len(entries)} mục bản đồ ({model_rounds_run} vòng học), "
+        f"xong: {len(entries)} mục bản đồ ({model_rounds_run} vòng học lượt này), "
         f"{total_hours:.2f} giờ tường; bản đồ: {args.manifest}"
     )
     return exit_code

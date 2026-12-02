@@ -19,6 +19,7 @@ from tools.kaggle.driver_11_2 import (
     _metrics_to_dict,
     append_manifest_entry,
     build_measures_for,
+    completed_entry_keys,
     compute_ceiling,
     compute_round_metrics,
     document_facts,
@@ -27,6 +28,7 @@ from tools.kaggle.driver_11_2 import (
     load_manifest,
     load_synthetic_round_data,
     load_wabo_rules,
+    main,
     make_candidate_id_for,
     max_reflector_calls,
     run_in_memory_measurement,
@@ -461,3 +463,34 @@ def test_vong_trong_bo_nho_khong_ghi_run() -> None:
         condition=DECLARE_ONLY,
     )
     assert entry["metrics"] == _metrics_to_dict(expected)
+
+
+def test_khoa_muc_da_ket_thuc_bo_qua_failed() -> None:
+    """Bản đồ đã có: chỉ vòng kết thúc không-fail mới bị bỏ qua khi chạy lại."""
+    entries = [
+        {"condition": POOLED, "source": "bpic2015", "tenant_id": "m1", "status": "succeeded"},
+        {
+            "condition": POOLED,
+            "source": "bpic2015",
+            "tenant_id": "m2",
+            "status": "budget_exceeded",
+        },
+        {
+            "condition": DECLARE_ONLY,
+            "source": "synthetic",
+            "tenant_id": "acme",
+            "status": "in_memory",
+        },
+        {"condition": POOLED, "source": "bpic2015", "tenant_id": "m3", "status": "failed"},
+    ]
+    assert completed_entry_keys(entries) == {
+        (POOLED, "bpic2015", "m1"),
+        (POOLED, "bpic2015", "m2"),
+        (DECLARE_ONLY, "synthetic", "acme"),
+    }
+    assert completed_entry_keys([]) == set()
+
+
+def test_carried_wall_time_am_bi_tu_choi() -> None:
+    """--carried-wall-time âm là tham số không hợp lệ (mã 2, trước khi nạp cấu hình)."""
+    assert main(["--config", "khong-ton-tai.toml", "--carried-wall-time", "-1"]) == 2
