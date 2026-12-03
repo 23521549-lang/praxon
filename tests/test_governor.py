@@ -618,12 +618,12 @@ children = []
 """,
     )
     assert table.policy.promote_tail_fraction == 0.2
-    assert table.policy.promote_tail_min_trials == 5
-    assert table.policy.promote_tail_min_confidence == 0.9
+    assert table.policy.promote_tail_min_trials == 8
+    assert table.policy.promote_tail_min_confidence == 0.95
     default = default_rule_table()
     assert default.policy.promote_tail_fraction == 0.2
-    assert default.policy.promote_tail_min_trials == 5
-    assert default.policy.promote_tail_min_confidence == 0.9
+    assert default.policy.promote_tail_min_trials == 8
+    assert default.policy.promote_tail_min_confidence == 0.95
 
 
 def test_cong_nang_cap_luat_manh_o_duoi_duoc_nang():
