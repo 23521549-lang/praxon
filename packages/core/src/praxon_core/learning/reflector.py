@@ -159,7 +159,11 @@ class Reflector:
         self._max_tokens = max_tokens
 
     def reflect(
-        self, trajectories: Sequence[Trajectory], facts: Sequence[FactRead]
+        self,
+        trajectories: Sequence[Trajectory],
+        facts: Sequence[FactRead],
+        *,
+        response_pass: bool = True,
     ) -> ReflectorResult:
         """Một lô trajectory thành Insight — khớp `ReflectorFn` của coordinator.
 
@@ -179,7 +183,9 @@ class Reflector:
         hai lượt. Lần gọi chính đã có `response` thì không gọi lượt hai —
         không tốn token thừa. Trần `max_insights_per_batch` áp dụng từng
         lượt (schema `maxItems` từng lượt), không cắt gộp. Lượt hai thất
-        bại thì cả lô thất bại như mọi lần gọi hỏng.
+        bại thì cả lô thất bại như mọi lần gọi hỏng. `response_pass=False`
+        tắt lượt hai (chuỗi nhiều vòng chỉ chạy lượt response ở vòng đầu —
+        giao thức nhanh 03/12/2026); mặc định True giữ nguyên hành vi S5b.
         """
         ordered = tuple(trajectories)
         if not ordered:
@@ -204,7 +210,7 @@ class Reflector:
                     cap=self._max_insights_per_batch,
                 )
             )
-            if any(rule.template == "response" for rule in rules):
+            if not response_pass or any(rule.template == "response" for rule in rules):
                 continue
             response_rules, response_in, response_out = self._call_model(
                 _trace_response_prompt(batch, facts, max_rules=self._max_insights_per_batch),

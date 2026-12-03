@@ -18,6 +18,7 @@ from tools.kaggle.driver_11_2 import (
     _mean_f1,
     _metrics_to_dict,
     append_manifest_entry,
+    as_trial_input_facts,
     build_measures_for,
     completed_entry_keys,
     compute_ceiling,
@@ -301,10 +302,11 @@ def test_tran_token_theo_cong_thuc_a4() -> None:
         compute_ceiling(n_trajectories=180, batch_size=10, max_cost_per_call=100, factor=2.0)
         == 36 * 100 * 2
     )
-    # Chuỗi nhiều vòng (S1): trần nhân theo số vòng.
+    # Chuỗi nhiều vòng: lượt response chỉ ở vòng đầu (giao thức nhanh
+    # 03/12/2026) nên tổng lần gọi = số lô x (rounds + 1) = 18 x 4.
     assert (
         compute_ceiling(n_trajectories=180, batch_size=10, max_cost_per_call=100, rounds=3)
-        == 36 * 3 * 100 * 3 // 2
+        == 18 * 4 * 100 * 3 // 2
     )
     with pytest.raises(ValueError):
         compute_ceiling(n_trajectories=10, batch_size=10, max_cost_per_call=100, rounds=0)
@@ -312,6 +314,39 @@ def test_tran_token_theo_cong_thuc_a4() -> None:
         max_reflector_calls(n_trajectories=10, batch_size=0)
     with pytest.raises(ValueError):
         compute_ceiling(n_trajectories=10, batch_size=10, max_cost_per_call=0)
+
+
+def test_as_trial_input_facts_dua_moi_fact_ve_trial() -> None:
+    facts = (
+        FactRead(
+            id="m1:response(A, B)",
+            scope="tenant",
+            canonical_key="response(A, B)",
+            template="response",
+            activation="A",
+            target="B",
+            condition=None,
+            status=FactStatus.ACTIVE,
+        ),
+        FactRead(
+            id="global:precedence(A, C)",
+            scope="global",
+            canonical_key="precedence(A, C)",
+            template="precedence",
+            activation="A",
+            target="C",
+            condition=None,
+            status=FactStatus.TRIAL,
+        ),
+    )
+    converted = as_trial_input_facts(facts)
+    assert [fact.status for fact in converted] == [FactStatus.TRIAL, FactStatus.TRIAL]
+    assert [fact.canonical_key for fact in converted] == [
+        "response(A, B)",
+        "precedence(A, C)",
+    ]
+    # Fact gốc không bị sửa (FactRead frozen, model_copy tạo bản mới).
+    assert facts[0].status is FactStatus.ACTIVE
 
 
 def test_bo_dem_candidate_tu_0_moi_vong() -> None:

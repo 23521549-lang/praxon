@@ -1086,6 +1086,25 @@ def test_reflect_luot_chinh_toan_precedence_thi_goi_luot_response():
     assert "precedence(A, B):" not in second_prompt
 
 
+def test_reflect_response_pass_tat_thi_khong_goi_luot_hai():
+    """response_pass=False: lượt chính toàn precedence vẫn đúng một lần gọi."""
+    precedence_text = _rules_text(_rule(template="precedence", activation="A", target="C"))
+    model, server = _model([precedence_text], prompt_tokens=5, completion_tokens=7)
+    reflector = Reflector(model)
+    result = reflector.reflect(
+        [
+            _trajectory(
+                "c1", ["A", "B", "C"], episode_ids=(UUID(int=1), UUID(int=2), UUID(int=3))
+            )
+        ],
+        [],
+        response_pass=False,
+    )
+    assert len(server.calls) == 1
+    assert [insight.canonical_key for insight in result.insights] == ["precedence(A, C)"]
+    assert (result.tokens_in, result.tokens_out) == (5, 7)
+
+
 def test_reflect_luot_chinh_co_response_thi_khong_goi_luot_hai():
     """Lượt chính đã có response → đúng một lần gọi, không tốn token thừa."""
     mixed_text = _rules_text(
