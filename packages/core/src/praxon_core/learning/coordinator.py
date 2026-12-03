@@ -825,6 +825,7 @@ def _run_learning_chain(
     reflect: ReflectorFn,
     measures_for: MeasuresFn,
     candidate_id_for: Callable[[], str],
+    reflect_later_rounds: ReflectorFn | None = None,
 ) -> RoundOutcome:
     """Thân dùng chung của một vòng (`run_learning_round`) và chuỗi vòng.
 
@@ -1134,7 +1135,11 @@ def _run_learning_chain(
                         rule_table=round.rule_table,
                         valid_start=round.valid_start,
                         retired_at=round.retired_at,
-                        reflect=reflect,
+                        reflect=(
+                            reflect
+                            if current_round == 0 or reflect_later_rounds is None
+                            else reflect_later_rounds
+                        ),
                         measures_for=measures_for,
                         candidate_id_for=candidate_id_for,
                         seen_insight_keys=seen_insight_keys,
@@ -1295,6 +1300,7 @@ def run_learning_rounds(
     reflect: ReflectorFn,
     measures_for: MeasuresFn,
     candidate_id_for: Callable[[], str],
+    reflect_later_rounds: ReflectorFn | None = None,
 ) -> RoundOutcome:
     """Chạy chuỗi `rounds` vòng học có nâng cấp trial → active (gói 6S S1).
 
@@ -1330,7 +1336,9 @@ def run_learning_rounds(
     vòng trước; resume từ checkpoint ở cuối một vòng thì chạy cổng
     nâng cấp của vòng đó (xác định, tính lại được) rồi đi tiếp. Một
     `run` duy nhất cho cả chuỗi. `rounds=1` chạy một vòng kèm nâng
-    cấp cuối vòng.
+    cấp cuối vòng. `reflect_later_rounds` (giao thức nhanh 03/12/2026)
+    là hàm reflect dùng cho vòng ≥ 1 thay `reflect` — driver truyền
+    bản tắt lượt response riêng; bỏ trống thì mọi vòng dùng `reflect`.
     """
     return _run_learning_chain(
         round,
@@ -1339,4 +1347,5 @@ def run_learning_rounds(
         reflect=reflect,
         measures_for=measures_for,
         candidate_id_for=candidate_id_for,
+        reflect_later_rounds=reflect_later_rounds,
     )

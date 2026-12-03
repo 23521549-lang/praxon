@@ -643,9 +643,12 @@ def compute_ceiling(
 ) -> int:
     """Trần token của một chuỗi vòng học (A.4; nhiều vòng: gói 6S S1).
 
-    Lần gọi tối đa (đã gồm lượt response) x số vòng x chi phí/lần gọi
-    lớn nhất đã đo x hệ số an toàn (mặc định 1,5). Trần là tham số
-    tính lúc chạy, không phải con số viết sẵn.
+    Lần gọi tối đa: vòng đầu tối đa hai lần mỗi lô (lần chính + lượt
+    response), các vòng sau một lần mỗi lô (lượt response chỉ ở vòng
+    đầu — giao thức nhanh 03/12/2026), nên tổng lần gọi =
+    số lô x (rounds + 1); nhân chi phí/lần gọi lớn nhất đã đo x hệ số
+    an toàn (mặc định 1,5). Trần là tham số tính lúc chạy, không phải
+    con số viết sẵn.
     """
     if max_cost_per_call < 1:
         raise ValueError(f"chi phí/lần gọi lớn nhất phải >= 1, nhận {max_cost_per_call}")
@@ -653,8 +656,10 @@ def compute_ceiling(
         raise ValueError(f"hệ số an toàn phải dương, nhận {factor}")
     if rounds < 1:
         raise ValueError(f"số vòng phải >= 1, nhận {rounds}")
-    calls = max_reflector_calls(n_trajectories=n_trajectories, batch_size=batch_size)
-    return math.ceil(calls * rounds * max_cost_per_call * factor)
+    if batch_size < 1:
+        raise ValueError(f"reflector_batch_size phải >= 1, nhận {batch_size}")
+    batches = math.ceil(n_trajectories / batch_size)
+    return math.ceil(batches * (rounds + 1) * max_cost_per_call * factor)
 
 
 def build_reflector(
@@ -1167,6 +1172,17 @@ def _git_head() -> str | None:
     return result.stdout.strip() or None
 
 
+def as_trial_input_facts(facts: tuple[FactRead, ...]) -> tuple[FactRead, ...]:
+    """Đưa mọi fact đầu vào về trạng thái trial (giao thức nhanh 03/12/2026).
+
+    Fact đầu vào vào vòng ở trial thì cổng nâng cấp cuối vòng xét cả
+    chúng (fact đầu vào trial qua cổng thành active, không qua thì vô
+    hình với tầng đo) — vòng học lọc được fact đầu vào sai thay vì chỉ
+    CONFIRM chúng. Thứ tự và mọi trường khác giữ nguyên.
+    """
+    return tuple(fact.model_copy(update={"status": FactStatus.TRIAL}) for fact in facts)
+
+
 def run_model_round(
     *,
     tenant: TenantRoundData,
@@ -1183,6 +1199,7 @@ def run_model_round(
     n_draws: int,
     carried_wall_time: float = 0.0,
     learning_rounds: int = 1,
+    trial_input_facts: bool = False,
 ) -> dict[str, Any]:
     """Chạy một vòng học có mô hình: round -> DB -> chỉ số -> mục bản đồ.
 
@@ -1235,7 +1252,7 @@ def run_model_round(
     learning_round = LearningRound(
         tenant_id=tenant.tenant_id,
         episode_rows=tenant.episode_rows,
-        facts=facts,
+        facts=as_trial_input_facts(facts) if trial_input_facts else facts,
         rule_table=rule_table,
         seed=seed,
         model_id=settings.model_id,
@@ -1269,6 +1286,11 @@ def run_model_round(
                 reflect=reflector.reflect,
                 measures_for=measures_for,
                 candidate_id_for=candidate_id_for,
+                reflect_later_rounds=(
+                    lambda trajectories, round_facts: reflector.reflect(
+                        trajectories, round_facts, response_pass=False
+                    )
+                ),
             )
         else:
             outcome = run_learning_round(
@@ -1384,6 +1406,7 @@ def run_model_round(
         note=note,
     )
     entry["learning_rounds"] = learning_rounds
+    entry["trial_input_facts"] = trial_input_facts
     entry["promoted_facts"] = len(outcome.promoted_keys)
     entry["duplicates_dropped"] = outcome.duplicates_dropped
     entry["promotion_warning"] = False
@@ -1593,6 +1616,17 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="commit code của lần chạy (mặc định: git rev-parse HEAD)",
     )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="ghi đè reflector_batch_size của cấu hình (giao thức nhanh 03/12/2026)",
+    )
+    parser.add_argument(
+        "--trial-input-facts",
+        action="store_true",
+        help="fact đầu vào vào vòng ở trạng thái trial, cổng nâng cấp lọc toàn bộ",
+    )
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 1:
         print(f"--limit phải >= 1, nhận {args.limit}", file=sys.stderr)
@@ -1605,6 +1639,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.learning_rounds < 1:
         print(f"--learning-rounds phải >= 1, nhận {args.learning_rounds}", file=sys.stderr)
+        return 2
+    if args.batch_size is not None and args.batch_size < 1:
+        print(f"--batch-size phải >= 1, nhận {args.batch_size}", file=sys.stderr)
         return 2
     if args.ceiling_factor <= 0.0:
         print(f"--ceiling-factor phải dương, nhận {args.ceiling_factor}", file=sys.stderr)
@@ -1621,12 +1658,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"không nạp được cấu hình: {exc}", file=sys.stderr)
         return 2
     config_hash = compute_config_hash(settings)
+    if args.batch_size is not None:
+        settings = settings.model_copy(update={"reflector_batch_size": args.batch_size})
+        config_hash = compute_config_hash(settings)
     if args.learning_rounds > 1:
         # Số vòng là một phần của cấu hình chạy: checkpoint của chuỗi
         # 3 vòng không được lẫn với checkpoint một vòng cùng settings.
         config_hash = hashlib.sha256(
             f"{config_hash}:learning_rounds={args.learning_rounds}".encode()
         ).hexdigest()
+    if args.trial_input_facts:
+        # Fact đầu vào qua cổng nâng cấp là một phần của cấu hình chạy:
+        # checkpoint không được lẫn với lượt fact đầu vào active.
+        config_hash = hashlib.sha256(f"{config_hash}:trial_input_facts=1".encode()).hexdigest()
     code_commit = args.code_commit or _git_head()
     if code_commit is None:
         print(
@@ -1791,6 +1835,7 @@ def main(argv: list[str] | None = None) -> int:
                     n_draws=settings.bootstrap_draws,
                     carried_wall_time=args.carried_wall_time,
                     learning_rounds=args.learning_rounds,
+                    trial_input_facts=args.trial_input_facts,
                 )
                 entry["document_base"] = doc_base
                 entry["wabo_rules"] = wabo_count

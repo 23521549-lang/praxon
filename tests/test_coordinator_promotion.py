@@ -517,3 +517,30 @@ def test_rounds_khong_hop_le_bi_tu_choi():
             measures_for=lambda candidate, delta: _measures(),
             candidate_id_for=_candidate_ids(),
         )
+
+
+def test_g_reflect_later_rounds_dung_tu_vong_2():
+    """reflect_later_rounds thay reflect từ vòng 2; vòng 1 vẫn reflect gốc."""
+    calls: list[str] = []
+
+    def reflect(
+        trajectories: Sequence[Trajectory], facts: Sequence[FactRead]
+    ) -> ReflectorResult:
+        calls.append("reflect")
+        return ReflectorResult(insights=(_response_insight(),))
+
+    def reflect_later(
+        trajectories: Sequence[Trajectory], facts: Sequence[FactRead]
+    ) -> ReflectorResult:
+        calls.append("later")
+        return ReflectorResult(insights=(_response_insight(),))
+
+    run_learning_rounds(
+        _round(_strong_cases()),
+        rounds=3,
+        reflect=reflect,
+        measures_for=lambda candidate, delta: _measures(),
+        candidate_id_for=_candidate_ids(),
+        reflect_later_rounds=reflect_later,
+    )
+    assert calls == ["reflect", "later", "later"]
