@@ -20,10 +20,15 @@ không hard-code số chính sách ở đây.
 
 Lỗi (spec dòng 219): gọi mô hình hỏng thì adapter 6.1 thử lại có giãn cách
 (theo `model_max_retries`/`model_retry_base_delay_seconds`); hết lượt thì
-adapter báo `ModelCallError`. Reflector KHÔNG thử lại lần nữa (tránh hai
-vòng thử lại nhân nhau) mà đổi lỗi thành `ReflectorBatchError` — bên gọi
-bắt một loại lỗi duy nhất để đánh dấu cả lô thất bại rồi dừng, không nuốt
-lỗi, không trả kết quả rỗng im lặng.
+adapter báo `ModelCallError`. Reflector KHÔNG thử lại cùng một lần gọi
+(tránh hai vòng thử lại nhân nhau) mà đổi lỗi thành `ReflectorBatchError`
+— bên gọi bắt một loại lỗi duy nhất để đánh dấu cả lô thất bại rồi dừng,
+không nuốt lỗi, không trả kết quả rỗng im lặng. Ngoại lệ duy nhất (sửa
+tràn context 05/12/2026): một lô đường trace thất bại vì tràn/parse thì
+Reflector chia đôi lô và gọi lại trên từng nửa với prompt nhỏ hơn (đệ quy
+tới lô 5) — đây không phải thử lại cùng lần gọi mà là giảm kích thước
+prompt, lưới an toàn khi prompt một lô vẫn tràn context dù đã nén facts;
+lô 5 vẫn hỏng thì `ReflectorBatchError` như cũ.
 
 Quyết định thiết kế (ghi rõ để review):
 - Trần cắt theo thứ tự mô hình trả về (luật đầu giữ lại): mô hình liệt kê
@@ -75,7 +80,6 @@ from praxon_core.adapters.language_model import LanguageModel, ModelCallError
 from praxon_core.learning.coordinator import ReflectorResult
 from praxon_core.learning.curator import FactRead, Insight, InsightSource
 from praxon_core.learning.declare_schema import (
-    DECLARE_OUTPUT_SCHEMA,
     DeclareRule,
     GroundedCombo,
     ReflectorOutputError,
@@ -93,6 +97,12 @@ __all__ = [
     "ReflectorBatchError",
     "reflector_from_settings",
 ]
+
+#: Cỡ lô nhỏ nhất còn được chia đôi khi một lô trace thất bại vì tràn
+#: (sửa tràn context 05/12/2026): lô ≤ 5 mà vẫn hỏng thì lỗi không còn
+#: do kích thước prompt (prompt lô 5 nhỏ hơn lô 20 khoảng 4 lần phần
+#: trace) nên ném `ReflectorBatchError` như cũ thay vì chia tiếp.
+_MIN_SPLIT_BATCH_SIZE = 5
 
 
 class ReflectorBatchError(RuntimeError):
@@ -175,6 +185,18 @@ class Reflector:
         trả kết quả rỗng, không gọi mô hình. Một lô nào thất bại thì cả lần
         gọi này thất bại (`ReflectorBatchError`) — không trả insight nửa vời.
 
+        Chia đôi lô khi tràn (sửa tràn context 05/12/2026): một lô thất
+        bại (gọi mô hình hỏng hoặc đầu ra không parse được — dấu hiệu
+        prompt + đầu ra vượt context) thì chia đôi lô và chạy lại từng
+        nửa với prompt nhỏ hơn, đệ quy tới lô 5 (`_MIN_SPLIT_BATCH_SIZE`);
+        trần luật chia tỉ lệ theo cỡ lô con (tổng trần hai nửa = trần lô
+        gốc) để mật độ insight không đổi. Lô 5 vẫn hỏng thì
+        `ReflectorBatchError` như cũ. Token của lần gọi hỏng không đếm
+        được (adapter không trả usage khi lỗi) nên tổng token có thể
+        thiếu phần của các lần gọi hỏng trước khi chia — dự trữ ngân
+        sách của coordinator tính theo số lần gọi dự kiến nên vẫn chặn
+        được trước khi gọi.
+
         Lượt gọi riêng `response` (S5b, 02/12/2026): lần gọi chính của một
         lô không sinh luật `response` nào thì gọi thêm một lần cho chính
         lô đó với prompt chỉ hỏi `response` + schema ép enum `["response"]`
@@ -183,7 +205,8 @@ class Reflector:
         hai lượt. Lần gọi chính đã có `response` thì không gọi lượt hai —
         không tốn token thừa. Trần `max_insights_per_batch` áp dụng từng
         lượt (schema `maxItems` từng lượt), không cắt gộp. Lượt hai thất
-        bại thì cả lô thất bại như mọi lần gọi hỏng. `response_pass=False`
+        bại thì cả lô thất bại như mọi lần gọi hỏng (và kích hoạt chia
+        đôi như trên). `response_pass=False`
         tắt lượt hai (chuỗi nhiều vòng chỉ chạy lượt response ở vòng đầu —
         giao thức nhanh 03/12/2026); mặc định True giữ nguyên hành vi S5b.
         """
@@ -195,43 +218,97 @@ class Reflector:
         tokens_out = 0
         for start in range(0, len(ordered), self._batch_size):
             batch = ordered[start : start + self._batch_size]
-            rules, batch_in, batch_out = self._call_model(
-                _trace_batch_prompt(batch, facts, max_rules=self._max_insights_per_batch),
-                json_schema=trace_output_schema(max_rules=self._max_insights_per_batch),
+            batch_insights, batch_in, batch_out = self._reflect_batch(
+                batch,
+                facts,
+                cap=self._max_insights_per_batch,
+                response_pass=response_pass,
             )
+            insights.extend(batch_insights)
             tokens_in += batch_in
             tokens_out += batch_out
-            insights.extend(
-                _rules_to_insights(
-                    rules,
-                    source=InsightSource.TRACE,
-                    scope="tenant",
-                    trajectories=batch,
-                    cap=self._max_insights_per_batch,
-                )
-            )
-            if not response_pass or any(rule.template == "response" for rule in rules):
-                continue
-            response_rules, response_in, response_out = self._call_model(
-                _trace_response_prompt(batch, facts, max_rules=self._max_insights_per_batch),
-                json_schema=trace_output_schema(
-                    max_rules=self._max_insights_per_batch, template="response"
-                ),
-            )
-            tokens_in += response_in
-            tokens_out += response_out
-            insights.extend(
-                _rules_to_insights(
-                    response_rules,
-                    source=InsightSource.TRACE,
-                    scope="tenant",
-                    trajectories=batch,
-                    cap=self._max_insights_per_batch,
-                )
-            )
         return ReflectorResult(
             insights=tuple(insights), tokens_in=tokens_in, tokens_out=tokens_out
         )
+
+    def _reflect_batch(
+        self,
+        batch: Sequence[Trajectory],
+        facts: Sequence[FactRead],
+        *,
+        cap: int,
+        response_pass: bool,
+    ) -> tuple[list[Insight], int, int]:
+        """Một lô trace: gọi chính (+ lượt response khi cần), chia đôi khi hỏng.
+
+        Thất bại (`ReflectorBatchError` từ `_call_model`) mà lô còn lớn
+        hơn `_MIN_SPLIT_BATCH_SIZE` thì chia đôi tại điểm giữa và chạy
+        đệ quy từng nửa — prompt mỗi nửa nhỏ hơn nên hết tràn; trần luật
+        chia tỉ lệ (nửa đầu nhận phần tỉ lệ theo cỡ, nửa sau nhận phần
+        còn lại, tối thiểu 1) để tổng trần hai nửa bằng trần lô gốc.
+        Lô đã ở cỡ tối thiểu mà vẫn hỏng thì ném lại lỗi gốc — không
+        nuốt lỗi, không trả insight nửa vời.
+        """
+        try:
+            return self._reflect_batch_once(batch, facts, cap=cap, response_pass=response_pass)
+        except ReflectorBatchError:
+            if len(batch) <= _MIN_SPLIT_BATCH_SIZE:
+                raise
+            middle = len(batch) // 2
+            first, second = batch[:middle], batch[middle:]
+            first_cap = max(1, cap * len(first) // len(batch))
+            second_cap = max(1, cap - first_cap)
+            first_insights, first_in, first_out = self._reflect_batch(
+                first, facts, cap=first_cap, response_pass=response_pass
+            )
+            second_insights, second_in, second_out = self._reflect_batch(
+                second, facts, cap=second_cap, response_pass=response_pass
+            )
+            return (
+                [*first_insights, *second_insights],
+                first_in + second_in,
+                first_out + second_out,
+            )
+
+    def _reflect_batch_once(
+        self,
+        batch: Sequence[Trajectory],
+        facts: Sequence[FactRead],
+        *,
+        cap: int,
+        response_pass: bool,
+    ) -> tuple[list[Insight], int, int]:
+        """Một lần chạy một lô trace: gọi chính, rồi lượt response nếu thiếu."""
+        insights: list[Insight] = []
+        rules, tokens_in, tokens_out = self._call_model(
+            _trace_batch_prompt(batch, facts, max_rules=cap),
+            json_schema=trace_output_schema(max_rules=cap),
+        )
+        insights.extend(
+            _rules_to_insights(
+                rules,
+                source=InsightSource.TRACE,
+                scope="tenant",
+                trajectories=batch,
+                cap=cap,
+            )
+        )
+        if not response_pass or any(rule.template == "response" for rule in rules):
+            return insights, tokens_in, tokens_out
+        response_rules, response_in, response_out = self._call_model(
+            _trace_response_prompt(batch, facts, max_rules=cap),
+            json_schema=trace_output_schema(max_rules=cap, template="response"),
+        )
+        insights.extend(
+            _rules_to_insights(
+                response_rules,
+                source=InsightSource.TRACE,
+                scope="tenant",
+                trajectories=batch,
+                cap=cap,
+            )
+        )
+        return insights, tokens_in + response_in, tokens_out + response_out
 
     def reflect_document(
         self,
@@ -412,10 +489,11 @@ class Reflector:
         phản hồi sai hợp đồng) thì nó báo `ModelCallError` — đổi thành
         `ReflectorBatchError` để bên gọi bắt một loại duy nhất. Đầu ra
         parse sai lược đồ cũng vậy (phòng thủ thêm, vì adapter đã kiểm
-        ở phía host). `json_schema` không truyền thì dùng schema chung
-        của đường trace; đường tài liệu truyền schema riêng có enum.
+        ở phía host). `json_schema` không truyền thì dùng schema đường
+        trace (`trace_output_schema()` — không trường `source` từ sửa
+        tràn context 05/12/2026); đường tài liệu truyền schema riêng.
         """
-        schema = json_schema if json_schema is not None else DECLARE_OUTPUT_SCHEMA
+        schema = json_schema if json_schema is not None else trace_output_schema()
         try:
             result = self._model.complete(
                 prompt,
@@ -455,11 +533,40 @@ def reflector_from_settings(settings: Settings, model: LanguageModel) -> Reflect
 
 
 def _facts_block(facts: Sequence[FactRead]) -> str:
-    """Fact hiện hành, một khóa mỗi dòng (để mô hình khỏi đề xuất lại)."""
-    keys = sorted(fact.canonical_key for fact in facts)
-    if not keys:
+    """Fact hiện hành dạng nén theo nhóm (để mô hình khỏi đề xuất lại).
+
+    Dạng nén (sửa tràn context 05/12/2026): fact không điều kiện gom
+    theo (template, activation) thành một dòng `- A -> B, C, D` mỗi
+    nhóm; fact có condition giữ khóa canonical đầy đủ ở mục riêng
+    `có điều kiện:` — điều kiện là đối số thứ ba của khóa nên gom theo
+    activation sẽ mất nó. Không mất thông tin: giải nén từng dòng nhóm
+    cho lại đúng tập khóa `template(activation, target)` gốc (kể cả
+    khóa trùng giữa các scope — target trùng vẫn liệt kê đủ số lần);
+    test giữ bất biến này. Dạng một-khóa-mỗi-dòng cũ chiếm 71-79%
+    prompt Reflector và lặp nguyên vẹn mọi lần gọi — prompt tệ nhất lô
+    20 vượt cả context 40.960 ở m2/m5 (chuỗi 04/12/2026 dừng ở m1);
+    dạng nén đưa khối facts m1 từ 45.749 xuống 17.262 ký tự (đo bằng
+    code thật, `simulate_fix3_2026-12-04.py`).
+    """
+    groups: dict[tuple[str, str], list[str]] = {}
+    conditioned: list[str] = []
+    for fact in facts:
+        if fact.condition is None:
+            groups.setdefault((fact.template, fact.activation), []).append(fact.target)
+        else:
+            conditioned.append(fact.canonical_key)
+    lines: list[str] = []
+    for template in sorted({tpl for tpl, _ in groups}):
+        lines.append(f"{template}:")
+        for tpl, activation in sorted(key for key in groups if key[0] == template):
+            targets = ", ".join(sorted(groups[(tpl, activation)]))
+            lines.append(f"- {activation} -> {targets}")
+    if conditioned:
+        lines.append("có điều kiện:")
+        lines.extend(f"- {key}" for key in sorted(conditioned))
+    if not lines:
         return "Chưa có fact nào."
-    return "\n".join(f"- {key}" for key in keys)
+    return "\n".join(lines)
 
 
 def _attributes_text(attributes: dict[str, Any]) -> str:
@@ -486,25 +593,18 @@ TRACE_TEMPLATE_DEFINITIONS = (
 )
 
 #: Ví dụ mẫu response cho prompt trace: cùng luật response đầu tiên của
-#: `DOCUMENT_FEW_SHOT_EXAMPLES` (từ vựng BPIC/Wabo, trích dẫn nguyên văn
-#: đoạn 30) — đường tài liệu sinh được response với ví dụ này.
+#: `DOCUMENT_FEW_SHOT_EXAMPLES` (từ vựng BPIC/Wabo) nhưng bỏ trường
+#: `source` — schema trace không còn trường này (sửa tràn context
+#: 05/12/2026); ví dụ còn `source` sẽ dạy mô hình sinh trường ngoài
+#: schema. Đường tài liệu sinh được response với luật này.
 TRACE_RESPONSE_EXAMPLE = (
-    '{"template": "response", "activation": "ontwerpbesluit", "target": '
-    '"ter inzage", "source": "In gevallen waarin een ander bestuursorgaan '
-    "dan burgemeester en wethouders bevoegd gezag is, ligt het "
-    "ontwerpbesluit, met de daarop betrekking hebbende stukken die "
-    "redelijkerwijs nodig zijn voor een beoordeling van het ontwerpbesluit, "
-    "tevens ter inzage in de gemeente waar het betrokken project in "
-    'hoofdzaak zal worden of wordt uitgevoerd."}'
+    '{"template": "response", "activation": "ontwerpbesluit", "target": "ter inzage"}'
 )
 
 #: Ví dụ mẫu precedence cho prompt trace: cùng luật precedence thứ hai
-#: của `DOCUMENT_FEW_SHOT_EXAMPLES` (trích dẫn nguyên văn đoạn 31).
+#: của `DOCUMENT_FEW_SHOT_EXAMPLES`, bỏ trường `source` như trên.
 TRACE_PRECEDENCE_EXAMPLE = (
-    '{"template": "precedence", "activation": "ter inzage", "target": '
-    '"beroep", "source": "De termijn voor indiening van een beroepschrift '
-    "tegen het besluit houdende de aanwijzing vangt aan met ingang van de "
-    'dag na die waarop dit besluit ter inzage is gelegd."}'
+    '{"template": "precedence", "activation": "ter inzage", "target": "beroep"}'
 )
 
 #: Khối ví dụ mẫu của prompt trace chính: câu mở đầu nói rõ ví dụ chỉ để

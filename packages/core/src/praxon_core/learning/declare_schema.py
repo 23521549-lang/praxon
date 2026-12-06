@@ -45,6 +45,11 @@ câu) trong đoạn mà luật đó lấy từ đó, là lần thử 2 chống l
 (9.1, 2026-11-09). Schema bắt buộc trường này (`minLength: 1`) nên mô
 hình thiếu trích dẫn thì cả lô sai lược đồ; đường tài liệu còn lọc cơ
 học sau parse, bỏ luật có trích dẫn không khớp đoạn (xem Reflector).
+Đường trace bỏ `source` khỏi schema (`trace_output_schema`, sửa tràn
+context 05/12/2026): ở đường trace trường này không được dùng khi tính
+evidence (evidence tính từ trajectory) nhưng mỗi luật kèm một trích dẫn
+dài làm đầu ra phình tới cắt cụt ở trần context (chuỗi 04/12/2026 dừng
+ở m1); đường tài liệu giữ nguyên yêu cầu `source` từng byte.
 
 Đường tài liệu có schema riêng (`document_output_schema`, lần thử 5,
 9.1, 2026-11-09): `activation`/`target` là enum 13 khái niệm Wabo
@@ -187,26 +192,35 @@ def document_output_schema(
 def trace_output_schema(
     *, max_rules: int | None = None, template: str | None = None
 ) -> dict[str, Any]:
-    """Trả schema đầu ra cho đường trace: luật theo `DECLARE_RULE_SCHEMA`.
+    """Trả schema đầu ra cho đường trace: luật không có trường `source`.
 
-    Giống `DECLARE_OUTPUT_SCHEMA` nhưng `max_rules` giới hạn số luật
-    trong mảng `rules` bằng `maxItems` — llama-server chuyển thành GBNF
-    nên mô hình không thể liệt kê quá trần (lỗi 11.2 P1 01/12/2026:
-    trần mềm trong prompt bị bỏ qua ở một lô, liệt kê tới đầy context
-    làm JSON bị cắt cụt, cả lô thất bại). `max_rules` là tham số của
-    bên gọi — Reflector truyền `max_insights_per_batch` từ cấu hình
-    (bất biến 4), không phải hằng chính sách hard-code; không truyền
-    thì không giới hạn, như hằng chung. Mỗi lần gọi dựng dict mới
-    (bản sao sâu) — hằng `DECLARE_OUTPUT_SCHEMA` không bị đổi tại chỗ.
+    Khác `DECLARE_OUTPUT_SCHEMA` ở một điểm: trường `source` bị gỡ khỏi
+    `properties` và `required` của luật (sửa tràn context 05/12/2026).
+    Ở đường trace `source` không được dùng khi tính evidence (evidence
+    tính từ trajectory — xem Reflector) nhưng mỗi luật kèm một trích
+    dẫn dài làm đầu ra phình: chuỗi 04/12/2026 dừng ở m1 vì prompt
+    38.337 token chiếm 93,6% context 40.960, đầu ra bị cắt cụt giữa
+    JSON. Đường tài liệu giữ nguyên `source` bắt buộc (lọc trích dẫn
+    là cơ chế chống liệt kê của 9.1) — `document_output_schema` và hằng
+    `DECLARE_OUTPUT_SCHEMA` không đổi từng byte; khóa đệm băm nội dung
+    nên schema trace mới cho khóa đệm mới, đúng thiết kế.
+
+    `max_rules` giới hạn số luật trong mảng `rules` bằng `maxItems` —
+    llama-server chuyển thành GBNF nên mô hình không thể liệt kê quá
+    trần (lỗi 11.2 P1 01/12/2026: trần mềm trong prompt bị bỏ qua ở một
+    lô, liệt kê tới đầy context làm JSON bị cắt cụt, cả lô thất bại).
+    `max_rules` là tham số của bên gọi — Reflector truyền
+    `max_insights_per_batch` từ cấu hình (bất biến 4), không phải hằng
+    chính sách hard-code; không truyền thì không giới hạn. Mỗi lần gọi
+    dựng dict mới (bản sao sâu) — hằng `DECLARE_OUTPUT_SCHEMA` không bị
+    đổi tại chỗ.
 
     `template` (S5b, 02/12/2026): ép trường `template` của mọi luật về
     đúng một mẫu tầng 1 (enum một phần tử) — lượt gọi riêng response
     của Reflector dùng schema này để mô hình không thể trả precedence
     ở tầng giải mã (lượt chạy 11.2: 6.820 insight toàn precedence,
-    response = 0). Không truyền `template` thì schema đúng như trước
-    từng byte (khóa đệm băm nội dung — schema mặc định không đổi).
-    Mẫu ngoài tầng 1 thì báo lỗi ngay tại đây (lỗi lập trình của bên
-    gọi, lộ ngay thay vì gửi schema vô nghĩa cho server).
+    response = 0). Mẫu ngoài tầng 1 thì báo lỗi ngay tại đây (lỗi lập
+    trình của bên gọi, lộ ngay thay vì gửi schema vô nghĩa cho server).
     """
     if max_rules is not None and max_rules < 1:
         raise ValueError(f"max_rules phải >= 1 khi được đặt, nhận {max_rules}")
@@ -215,10 +229,13 @@ def trace_output_schema(
             f"template phải thuộc tầng 1 {TIER_1_TEMPLATES} khi được đặt, nhận {template!r}"
         )
     schema = copy.deepcopy(DECLARE_OUTPUT_SCHEMA)
+    rule_schema = schema["properties"]["rules"]["items"]
+    del rule_schema["properties"]["source"]
+    rule_schema["required"].remove("source")
     if max_rules is not None:
         schema["properties"]["rules"]["maxItems"] = max_rules
     if template is not None:
-        schema["properties"]["rules"]["items"]["properties"]["template"]["enum"] = [template]
+        rule_schema["properties"]["template"]["enum"] = [template]
     return schema
 
 
@@ -305,13 +322,15 @@ class DeclareRule:
     Đây là hình dạng đầu ra của mô hình — chưa phải `Insight`: mô hình
     không biết case làm bằng chứng hay phạm vi, hai thứ đó Reflector (6.4)
     gắn thêm khi xây Insight. `source` là trích dẫn nguyên văn trong đoạn
-    mà luật lấy từ đó (một câu hoặc một phần câu).
+    mà luật lấy từ đó (một câu hoặc một phần câu) — bắt buộc ở đường tài
+    liệu; đường trace không còn trường này trong schema (sửa tràn context
+    05/12/2026) nên luật trace mang `source` rỗng.
     """
 
     template: str
     activation: str
     target: str
-    source: str
+    source: str = ""
     condition: Condition | None = None
 
     @property
@@ -377,7 +396,10 @@ def parse_reflector_output(
                 template=str(raw["template"]),
                 activation=str(raw["activation"]),
                 target=str(raw["target"]),
-                source=str(raw["source"]),
+                # Đường trace không còn trường source trong schema (sửa
+                # tràn context 05/12/2026) — thiếu thì rỗng; đường tài
+                # liệu schema vẫn bắt buộc nên thiếu đã bị chặn ở trên.
+                source=str(raw.get("source", "")),
                 condition=condition,
             )
         )

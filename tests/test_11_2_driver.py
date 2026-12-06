@@ -314,6 +314,14 @@ def test_tran_token_theo_cong_thuc_a4() -> None:
         max_reflector_calls(n_trajectories=10, batch_size=0)
     with pytest.raises(ValueError):
         compute_ceiling(n_trajectories=10, batch_size=10, max_cost_per_call=0)
+    # Chi phí/lần gọi vượt context mô hình (40.960) là vô nghĩa: một lần
+    # gọi không tốn hơn context (sửa tràn context 05/12/2026).
+    with pytest.raises(ValueError, match="vượt context"):
+        compute_ceiling(n_trajectories=10, batch_size=10, max_cost_per_call=45000)
+    assert (
+        compute_ceiling(n_trajectories=10, batch_size=10, max_cost_per_call=40960)
+        == 1 * 2 * 40960 * 3 // 2
+    )
 
 
 def test_as_trial_input_facts_dua_moi_fact_ve_trial() -> None:

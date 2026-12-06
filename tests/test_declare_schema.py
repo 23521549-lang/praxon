@@ -52,6 +52,18 @@ def _rule(
     return rule
 
 
+def _trace_rule(
+    template: str = "response",
+    activation: str = "A",
+    target: str = "B",
+    condition: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Luật đường trace: như `_rule` nhưng không có `source` (schema trace 05/12/2026)."""
+    rule = _rule(template=template, activation=activation, target=target, condition=condition)
+    del rule["source"]
+    return rule
+
+
 def test_dau_ra_hop_le_parse_thanh_luat():
     rules = parse_reflector_output(
         json.dumps(
@@ -400,6 +412,28 @@ def test_document_schema_khong_max_rules_thi_khong_co_max_items():
     assert "maxItems" not in document_output_schema()["properties"]["rules"]
 
 
+def test_trace_schema_khong_co_source():
+    """Schema trace không có `source`: thiếu thì parse được (source rỗng), có thì bị chặn.
+
+    Sửa tràn context 05/12/2026: `source` ở đường trace tốn token đầu
+    ra mà không được dùng khi tính evidence. Đường tài liệu vẫn bắt
+    buộc `source` như cũ (hằng chung không đổi).
+    """
+    from praxon_core.learning.declare_schema import trace_output_schema
+
+    schema = trace_output_schema()
+    rule_schema = schema["properties"]["rules"]["items"]
+    assert "source" not in rule_schema["properties"]
+    assert "source" not in rule_schema["required"]
+    rules = parse_reflector_output(json.dumps({"rules": [_trace_rule()]}), schema=schema)
+    assert rules[0].source == ""
+    with pytest.raises(ReflectorOutputError):
+        parse_reflector_output(json.dumps({"rules": [_rule()]}), schema=schema)
+    # Hằng chung (đường tài liệu) vẫn bắt buộc source.
+    with pytest.raises(ReflectorOutputError):
+        parse_reflector_output(json.dumps({"rules": [_trace_rule()]}))
+
+
 @pytest.mark.parametrize("max_rules", [0, -1])
 def test_document_schema_max_rules_khong_hop_le_thi_loi(max_rules):
     """`max_rules` phải >= 1 khi được đặt; 0 hay âm là lỗi lập trình, lộ ngay."""
@@ -418,22 +452,32 @@ def test_trace_schema_max_rules_gioi_han_mang_rules():
 
     schema = trace_output_schema(max_rules=2)
     assert schema["properties"]["rules"]["maxItems"] == 2
-    one = _rule(activation="A", target="B")
-    two = _rule(activation="B", target="C")
+    one = _trace_rule(activation="A", target="B")
+    two = _trace_rule(activation="B", target="C")
     rules = parse_reflector_output(json.dumps({"rules": [one, two]}), schema=schema)
     assert len(rules) == 2
-    three = _rule(activation="C", target="D")
+    three = _trace_rule(activation="C", target="D")
     with pytest.raises(ReflectorOutputError):
         parse_reflector_output(json.dumps({"rules": [one, two, three]}), schema=schema)
 
 
 def test_trace_schema_khong_max_rules_thi_khong_co_max_items():
-    """Không truyền `max_rules` thì schema trace như hằng chung: không có `maxItems`."""
+    """Không truyền `max_rules` thì không có `maxItems`; schema trace bỏ `source`.
+
+    Schema trace khác hằng chung đúng ở trường `source` (sửa tràn
+    context 05/12/2026): `source` không còn trong `properties` lẫn
+    `required`, còn lại giống hệt `DECLARE_OUTPUT_SCHEMA`.
+    """
+    import copy
+
     from praxon_core.learning.declare_schema import trace_output_schema
 
     schema = trace_output_schema()
     assert "maxItems" not in schema["properties"]["rules"]
-    assert schema == DECLARE_OUTPUT_SCHEMA
+    expected = copy.deepcopy(DECLARE_OUTPUT_SCHEMA)
+    del expected["properties"]["rules"]["items"]["properties"]["source"]
+    expected["properties"]["rules"]["items"]["required"].remove("source")
+    assert schema == expected
 
 
 @pytest.mark.parametrize("max_rules", [0, -1])
@@ -478,25 +522,26 @@ def test_trace_schema_template_ep_enum_mot_mau():
     assert template_enum == ["response"]
     assert schema["properties"]["rules"]["maxItems"] == 3
     rules = parse_reflector_output(
-        json.dumps({"rules": [_rule(template="response", activation="A", target="B")]}),
+        json.dumps({"rules": [_trace_rule(template="response", activation="A", target="B")]}),
         schema=schema,
     )
     assert [rule.template for rule in rules] == ["response"]
     with pytest.raises(ReflectorOutputError):
         parse_reflector_output(
-            json.dumps({"rules": [_rule(template="precedence", activation="A", target="B")]}),
+            json.dumps(
+                {"rules": [_trace_rule(template="precedence", activation="A", target="B")]}
+            ),
             schema=schema,
         )
 
 
 def test_trace_schema_template_mac_dinh_giu_nguyen_hai_mau():
-    """Không truyền `template` thì enum vẫn đủ hai mẫu — schema mặc định không đổi."""
+    """Không truyền `template` thì enum vẫn đủ hai mẫu — chỉ `source` bị gỡ."""
     from praxon_core.learning.declare_schema import trace_output_schema
 
     for schema in (trace_output_schema(), trace_output_schema(max_rules=2)):
         template_enum = schema["properties"]["rules"]["items"]["properties"]["template"]["enum"]
         assert template_enum == ["response", "precedence"]
-    assert trace_output_schema() == DECLARE_OUTPUT_SCHEMA
 
 
 @pytest.mark.parametrize("template", ["succession", "init", "", "Response"])

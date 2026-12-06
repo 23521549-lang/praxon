@@ -64,6 +64,7 @@ from praxon_core.learning.reflector import (
     Reflector,
     ReflectorBatchError,
     _document_prompt,
+    _facts_block,
     _filter_rules_by_source_quote,
     _grounded_document_prompt,
     _one_rule_key,
@@ -84,14 +85,21 @@ def _rule(
     activation: str = "A",
     target: str = "B",
     condition: dict[str, Any] | None = None,
+    source: str | None = None,
 ) -> dict[str, Any]:
-    """Một luật Declare dạng dict (đúng schema 6.2)."""
+    """Một luật Declare dạng dict (đúng schema 6.2).
+
+    Mặc định không có `source` — schema đường trace không còn trường
+    này (sửa tràn context 05/12/2026); test đường tài liệu truyền
+    `source=` hoặc gán `rule["source"]` vì schema tài liệu vẫn bắt buộc.
+    """
     rule: dict[str, Any] = {
         "template": template,
         "activation": activation,
         "target": target,
-        "source": "De aanvraag wordt ingediend.",
     }
+    if source is not None:
+        rule["source"] = source
     if condition is not None:
         rule["condition"] = condition
     return rule
@@ -128,15 +136,22 @@ def _trajectory(
 
 
 def _fact(canonical_key: str, scope: str = "tenant") -> FactRead:
-    """Một fact hiện hành tối thiểu (chỉ để đưa vào prompt)."""
+    """Một fact hiện hành tối thiểu (chỉ để đưa vào prompt).
+
+    Tách template/activation/target/condition từ khóa canonical để
+    khối facts dạng nén (gom theo template + activation) phản ánh đúng
+    khóa — khóa có điều kiện dạng `template(A, B, điều kiện)`.
+    """
+    template, _, rest = canonical_key.partition("(")
+    parts = [part.strip() for part in rest.rstrip(")").split(",")]
     return FactRead(
         id="33333333-3333-3333-3333-333333333333",
         scope=scope,
         canonical_key=canonical_key,
-        template="response",
-        activation="A",
-        target="B",
-        condition=None,
+        template=template,
+        activation=parts[0],
+        target=parts[1],
+        condition=", ".join(parts[2:]) if len(parts) > 2 else None,
         status=FactStatus.ACTIVE,
     )
 
@@ -588,7 +603,7 @@ def test_lo_rong_khong_goi_mo_hinh():
 
 
 def test_prompt_chua_trace_va_fact_hien_hanh():
-    """Prompt chứa case của lô và khóa fact hiện hành (để mô hình khỏi đề xuất lại)."""
+    """Prompt chứa case của lô và fact hiện hành dạng nén (khỏi đề xuất lại)."""
     model, server = _model([_rules_text(_rule())])
     reflector = Reflector(model)
     reflector.reflect(
@@ -597,7 +612,7 @@ def test_prompt_chua_trace_va_fact_hien_hanh():
     )
     prompt = _prompt(server.calls[0])
     assert "c1" in prompt and "A -> B" in prompt and "case_type=X" in prompt
-    assert "response(X, Y)" in prompt and "precedence(P, Q)" in prompt
+    assert "response:\n- X -> Y" in prompt and "precedence:\n- P -> Q" in prompt
 
 
 def test_reflector_gui_dung_schema_cho_adapter():
@@ -1025,7 +1040,8 @@ def test_trace_prompt_chua_vi_du_hai_mau_dung_dinh_dang():
     assert precedence["template"] == "precedence"
     assert (precedence["activation"], precedence["target"]) == ("ter inzage", "beroep")
     for example in (response, precedence):
-        assert set(example) == {"template", "activation", "target", "source"}
+        # Schema trace không còn trường source (sửa tràn context 05/12/2026).
+        assert set(example) == {"template", "activation", "target"}
     prompt = _trace_batch_prompt([_trajectory("c1", ["A", "B"])], [], max_rules=20)
     assert prompt.count(TRACE_FEW_SHOT_EXAMPLES) == 1
 
@@ -1044,7 +1060,7 @@ def test_trace_response_prompt_chi_hoi_response():
     assert TRACE_PRECEDENCE_EXAMPLE not in prompt
     assert "Tối đa 7 luật." in prompt
     assert "c1" in prompt and "A -> B" in prompt and "case_type=X" in prompt
-    assert "precedence(P, Q)" in prompt
+    assert "precedence:\n- P -> Q" in prompt
     assert prompt.endswith("/no_think")
 
 
@@ -1597,3 +1613,99 @@ def test_grounded_document_prompt_khong_co_loai_tru():
     assert DOCUMENT_ONE_RULE_NOTE in prompt
     assert DOCUMENT_EXCLUSION_INTRO not in prompt
     assert _GROUNDED_CHUNK in prompt
+
+
+# --- Sửa tràn context 05/12/2026: nén facts + chia đôi lô khi tràn ---
+
+
+def _decompress_facts_block(block: str) -> list[str]:
+    """Giải nén khối facts dạng nhóm về danh sách khóa canonical (kiểm mất mát)."""
+    keys: list[str] = []
+    template: str | None = None
+    conditioned = False
+    for line in block.splitlines():
+        if line == "có điều kiện:":
+            conditioned = True
+            continue
+        if line.endswith(":") and not line.startswith("- "):
+            template = line[:-1]
+            continue
+        assert line.startswith("- "), line
+        body = line[2:]
+        if conditioned:
+            keys.append(body)
+            continue
+        activation, _, targets = body.partition(" -> ")
+        assert template is not None
+        for target in targets.split(", "):
+            keys.append(f"{template}({activation}, {target})")
+    return keys
+
+
+def test_facts_block_nen_theo_nhom_khong_mat_fact():
+    """Dạng nén: giải nén cho lại đúng tập khóa gốc, kể cả fact có điều kiện và khóa trùng."""
+    facts = [
+        _fact("response(A, B)"),
+        _fact("response(A, C)"),
+        _fact("response(A, B)", scope="global"),
+        _fact("precedence(P, Q)"),
+        _fact("response(X, Y, case_type = Z)"),
+        _fact("precedence(A, B)"),
+    ]
+    block = _facts_block(facts)
+    assert sorted(_decompress_facts_block(block)) == sorted(f.canonical_key for f in facts)
+    assert "response:\n- A -> B, B, C" in block
+    assert "có điều kiện:\n- response(X, Y, case_type = Z)" in block
+
+
+def test_facts_block_rong():
+    """Không fact nào thì khối facts là câu báo rỗng như trước."""
+    assert _facts_block([]) == "Chưa có fact nào."
+
+
+class _OverflowStubModel:
+    """Mô hình giả tràn context: lô > 10 trajectory thì trả JSON cụt, lô nhỏ thì trả luật.
+
+    Đếm số trace trong prompt qua số dòng `- c` (case_id bắt đầu bằng c)
+    để quyết định tràn — mô phỏng prompt vượt context bị cắt cụt đầu ra.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def complete(
+        self,
+        prompt: str,
+        *,
+        json_schema: Mapping[str, Any] | None = None,
+        temperature: float = 0.0,
+        seed: int | None = None,
+        max_tokens: int | None = None,
+    ) -> CompletionResult:
+        self.calls.append({"prompt": prompt, "json_schema": json_schema})
+        n_cases = prompt.count("\n- c")
+        if n_cases > 10:
+            return CompletionResult(text='{"rules": [{"template": "response", "activ')
+        return CompletionResult(text=_rules_text(_rule()))
+
+
+def test_reflect_lo_tran_thi_chia_doi_roi_thanh_cong():
+    """Lô 20 tràn → chia đôi thành 10+10, cả hai qua; trần luật chia tỉ lệ 10/10."""
+    model = _OverflowStubModel()
+    reflector = Reflector(model, batch_size=20, max_insights_per_batch=20)
+    trajectories = [_trajectory(f"c{i}", ["A", "B"]) for i in range(20)]
+    result = reflector.reflect(trajectories, [])
+    assert [insight.canonical_key for insight in result.insights] == ["response(A, B)"] * 2
+    assert len(model.calls) == 3
+    caps = [call["json_schema"]["properties"]["rules"]["maxItems"] for call in model.calls]
+    assert caps == [20, 10, 10]
+
+
+def test_reflect_lo_5_van_hong_thi_lo_that_bai():
+    """Lô đã ở cỡ tối thiểu 5 mà vẫn hỏng thì ReflectorBatchError, không chia tiếp."""
+    model = _StubModel('{"rules": [{"template": "response", "activ')
+    reflector = Reflector(model, batch_size=20)
+    trajectories = [_trajectory(f"c{i}", ["A", "B"]) for i in range(5)]
+    with pytest.raises(ReflectorBatchError):
+        reflector.reflect(trajectories, [])
+    assert len(model.prompts) == 1

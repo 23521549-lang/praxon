@@ -108,7 +108,6 @@ class _FakeModel:
                             "template": template,
                             "activation": activation,
                             "target": target,
-                            "source": "De aanvraag wordt ingediend.",
                         }
                     ]
                 }
@@ -144,7 +143,6 @@ class _SameRuleModel:
                             "template": "response",
                             "activation": "step_01",
                             "target": "step_02",
-                            "source": "De aanvraag wordt ingediend.",
                         }
                     ]
                 }
