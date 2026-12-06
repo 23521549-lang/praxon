@@ -32,6 +32,7 @@ from tools.kaggle.driver_11_2 import (
     main,
     make_candidate_id_for,
     max_reflector_calls,
+    measured_fact_set,
     run_in_memory_measurement,
     wabo_facts,
 )
@@ -56,6 +57,7 @@ from praxon_core.learning.beta import (
 )
 from praxon_core.learning.calibration import FLAT_PRIOR_CONFIDENCE, count_rule_evidence
 from praxon_core.learning.candidate import FactStatus
+from praxon_core.learning.coordinator import RoundOutcome
 from praxon_core.learning.curator import (
     DeltaKind,
     FactRead,
@@ -65,6 +67,7 @@ from praxon_core.learning.curator import (
     to_candidate,
 )
 from praxon_core.learning.rules import default_rule_table
+from praxon_core.repositories.runs import RunRow
 
 
 def _tenant() -> TenantRoundData:
@@ -355,6 +358,49 @@ def test_as_trial_input_facts_dua_moi_fact_ve_trial() -> None:
     ]
     # Fact gốc không bị sửa (FactRead frozen, model_copy tạo bản mới).
     assert facts[0].status is FactStatus.ACTIVE
+
+
+def test_measured_fact_set_giu_fact_dau_vao_trial_chua_nang() -> None:
+    """Tập đo phải dùng fact đầu vào dạng trial khi --trial-input-facts.
+
+    Tái hiện lỗi chuỗi 06/12/2026: measured_fact_set nhận fact đầu vào
+    gốc (ACTIVE) nên fact chưa qua cổng nâng cấp vẫn tính vào chỉ số,
+    violation m1 đo 0,312 thay vì 0,106. Fact không có hàng trong
+    fact_rows phải giữ nguyên trạng thái trial của đầu vào vòng học.
+    """
+    trial_input = (
+        FactRead(
+            id="m1:response(A, B)",
+            scope="tenant",
+            canonical_key="response(A, B)",
+            template="response",
+            activation="A",
+            target="B",
+            condition=None,
+            status=FactStatus.TRIAL,
+        ),
+    )
+    outcome = RoundOutcome(
+        trajectories=(),
+        insights=(),
+        decisions=(),
+        candidate_ids=(),
+        fact_rows=(),
+        fact_closes=(),
+        events=(),
+        run_row=RunRow(
+            tenant_id="m1",
+            seed=42,
+            model_id="model-gia",
+            model_revision="rev-gia",
+            code_commit="0" * 40,
+            config_hash="c" * 64,
+            data_hash="d" * 64,
+            status="succeeded",
+        ),
+    )
+    measured = measured_fact_set(input_facts=trial_input, outcome=outcome)
+    assert [fact.status for fact in measured] == [FactStatus.TRIAL]
 
 
 def test_bo_dem_candidate_tu_0_moi_vong() -> None:
