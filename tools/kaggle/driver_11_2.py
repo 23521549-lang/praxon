@@ -931,7 +931,14 @@ def write_round_to_db(
                 collisions_closed += _close_colliding_facts(
                     conn, fact_row=fact_row, retired_at=collision_retired_at
                 )
-                db_id = candidate_map.get(fact_row.candidate_id or "")
+                if fact_row.candidate_id is None:
+                    # Fact tài liệu/fact đầu vào qua cổng nâng cấp không
+                    # sinh từ candidate của Reflector: ghi thẳng với
+                    # candidate_id NULL (fact seed, V4 cho qua).
+                    if insert_fact(conn, fact_row):
+                        facts_written += 1
+                    continue
+                db_id = candidate_map.get(fact_row.candidate_id)
                 if db_id is None:
                     raise ValueError(
                         f"fact {fact_row.canonical_key}: candidate "
