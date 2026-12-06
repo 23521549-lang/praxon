@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -516,6 +517,56 @@ def _duplicate_key_outcome() -> RoundOutcome:
             status="succeeded",
         ),
     )
+
+
+def test_ghi_fact_tai_lieu_khong_candidate(tmp_path: Path, pg: None) -> None:
+    """Fact tài liệu qua cổng nâng cấp (candidate_id=None) ghi được vào DB.
+
+    Tái hiện lỗi chuỗi 05/12/2026: fact đầu vào trial qua cổng nâng cấp
+    vào fact_rows với candidate_id=None; write_round_to_db tra
+    candidate_map cho khóa rỗng và ném ValueError, driver chết ở cuối m1.
+    Fact seed candidate_id NULL là đường hợp lệ (insert_fact, V4 cho qua).
+    """
+    tenant = _acme_round_data()
+    settings = _settings(checkpoint_every_n_cases=20)
+    connect = make_role_connect(
+        base_dsn=ADMIN_DSN,
+        tenant_password=TENANT_PASSWORD,
+        promoter_password=PROMOTER_PASSWORD,
+    )
+    base = _duplicate_key_outcome()
+    document_fact = replace(
+        base.fact_rows[0],
+        candidate_id=None,
+        status="active",
+        canonical_key="precedence(step_03, step_04)",
+        activation="step_03",
+        target="step_04",
+    )
+    outcome = replace(base, fact_rows=(document_fact,))
+    result = write_round_to_db(
+        outcome=outcome,
+        run_row=RunRow(
+            tenant_id="acme",
+            seed=SEED,
+            model_id="model-gia",
+            model_revision="rev-gia",
+            code_commit=CODE_COMMIT,
+            config_hash=compute_config_hash(settings),
+            data_hash=tenant.data_hash,
+            status="succeeded",
+        ),
+        tenant_id="acme",
+        connect=connect,
+    )
+    assert result["facts_written"] >= 1
+    with as_role("acme__reader") as conn:
+        rows = conn.execute(
+            "SELECT status FROM fact WHERE tenant_id = 'acme' "
+            "AND canonical_key = 'precedence(step_03, step_04)' "
+            "AND candidate_id IS NULL"
+        ).fetchall()
+    assert [row[0] for row in rows] == ["active"]
 
 
 def test_chay_tiep_tu_checkpoint_hoan_thanh_khong_goi_mo_hinh(tmp_path: Path, pg: None) -> None:
