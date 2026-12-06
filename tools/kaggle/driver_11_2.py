@@ -1277,10 +1277,11 @@ def run_model_round(
         resume_note = f"; chạy tiếp từ checkpoint {len(checkpoint.cases_done)} case"
         if carried > 0:
             resume_note += f" (wall_time gồm {carried:.1f}s của lượt trước)"
+    round_facts = as_trial_input_facts(facts) if trial_input_facts else facts
     learning_round = LearningRound(
         tenant_id=tenant.tenant_id,
         episode_rows=tenant.episode_rows,
-        facts=as_trial_input_facts(facts) if trial_input_facts else facts,
+        facts=round_facts,
         rule_table=rule_table,
         seed=seed,
         model_id=settings.model_id,
@@ -1389,7 +1390,7 @@ def run_model_round(
         tenant_id=tenant.tenant_id,
         connect=connect,
     )
-    measured = measured_fact_set(input_facts=facts, outcome=outcome)
+    measured = measured_fact_set(input_facts=round_facts, outcome=outcome)
     metrics = compute_round_metrics(
         measured_facts=measured,
         tenant_data=tenant.tenant_data,
