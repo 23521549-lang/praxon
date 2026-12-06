@@ -208,6 +208,22 @@ một lần gọi không bao giờ tốn hơn ctx-size token. Vòng thử P0 dù
 này khi chưa có số đo thật (xem A.4 của đề xuất).
 """
 
+MODEL_CONTEXT_TOKENS = 40960
+"""Context của llama-server trên notebook Kaggle (`--ctx-size 40960`).
+
+Một lần gọi không bao giờ tốn hơn số này (prompt + đầu ra bị cắt ở
+trần context), nên `--max-cost-per-call` lớn hơn nó là vô nghĩa và bị
+driver từ chối (mã thoát 2) — chuỗi 04/12/2026 chạy với 45.000 > ctx
+nên trần token tính thừa và không ai nhận ra prompt đã vượt context
+cho tới khi lô đầu tiên bị cắt cụt JSON. Số đo lại sau sửa tràn
+context 05/12/2026 bằng code mới trên dữ liệu BPIC thật
+(`measure_new_prompt_2026-12-05.py`): prompt tệ nhất 29.981 token
+(m2, lô 20) + đầu ra ≤1.261 token = 31.242 token mỗi lần gọi;
+`token_budget_reserve_per_call` trong TOML của notebook phải ≥ số
+này (reserve cũ 29.200 là số đo thời lô 10, nhỏ hơn prompt lô 20 đã
+nén). Server đổi `--ctx-size` thì hằng này phải đổi theo.
+"""
+
 CEILING_SAFETY_FACTOR = 1.5
 """Hệ số an toàn cho công thức trần (A.4): biên cho prompt dài ngắn khác
 nhau theo tenant, lần gọi thử lại và cache miss nhiều hơn dự kiến."""
@@ -652,6 +668,11 @@ def compute_ceiling(
     """
     if max_cost_per_call < 1:
         raise ValueError(f"chi phí/lần gọi lớn nhất phải >= 1, nhận {max_cost_per_call}")
+    if max_cost_per_call > MODEL_CONTEXT_TOKENS:
+        raise ValueError(
+            f"chi phí/lần gọi lớn nhất {max_cost_per_call} vượt context mô hình "
+            f"{MODEL_CONTEXT_TOKENS} token: một lần gọi không tốn hơn context"
+        )
     if factor <= 0.0:
         raise ValueError(f"hệ số an toàn phải dương, nhận {factor}")
     if rounds < 1:
@@ -1634,6 +1655,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_cost_per_call < 1:
         print(
             f"--max-cost-per-call phải >= 1, nhận {args.max_cost_per_call}",
+            file=sys.stderr,
+        )
+        return 2
+    if args.max_cost_per_call > MODEL_CONTEXT_TOKENS:
+        print(
+            f"--max-cost-per-call {args.max_cost_per_call} vượt context mô hình "
+            f"{MODEL_CONTEXT_TOKENS} token: một lần gọi không tốn hơn context",
             file=sys.stderr,
         )
         return 2

@@ -155,7 +155,6 @@ class FakeModel:
                             "template": "response",
                             "activation": "A",
                             "target": "B",
-                            "source": "De aanvraag wordt ingediend.",
                         }
                     ]
                 }
