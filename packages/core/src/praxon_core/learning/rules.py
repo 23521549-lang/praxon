@@ -194,6 +194,8 @@ class Policy(BaseModel):
     promote_tail_fraction: float = Field(default=0.2, gt=0.0, le=1.0)
     promote_tail_min_trials: int = Field(default=8, ge=1)
     promote_tail_min_confidence: float = Field(default=0.95, ge=0.0, le=1.0)
+    promote_validation_min_trials: int = Field(default=5, ge=1)
+    promote_validation_min_confidence: float = Field(default=0.90, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def _check_order(self) -> Policy:

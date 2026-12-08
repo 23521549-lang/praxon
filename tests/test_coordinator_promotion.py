@@ -81,6 +81,7 @@ def _round(
     token_budget_total: int = 0,
     token_budget_reserve_per_call: int = 2048,
     reflector_batch_size: int = 10,
+    validation_trajectories: tuple[Trajectory, ...] = (),
 ) -> LearningRound:
     return LearningRound(
         tenant_id="acme",
@@ -102,6 +103,7 @@ def _round(
         token_budget_total=token_budget_total,
         token_budget_reserve_per_call=token_budget_reserve_per_call,
         reflector_batch_size=reflector_batch_size,
+        validation_trajectories=validation_trajectories,
     )
 
 
@@ -200,6 +202,58 @@ def test_a_nang_cap_lam_chi_so_doi_khac_duong_co_so():
     assert old.promoted_keys == ()
     assert [row.status for row in old.fact_rows] == ["trial"]
     assert compute_metrics(_eval_facts(old), reference, traces, "acme") == baseline
+
+
+def test_h_validation_yeu_chan_nang_cap_trong_chuoi():
+    # R2 Đường A: cùng dữ liệu học mạnh, cửa sổ validation yếu (luật
+    # response(A,B) chỉ đúng 4/10) thì chuỗi không nâng fact nào;
+    # validation mạnh thì nâng như test (a).
+    def reflect(
+        trajectories: Sequence[Trajectory], facts: Sequence[FactRead]
+    ) -> ReflectorResult:
+        return ReflectorResult(insights=(_response_insight(),))
+
+    def _validation(good: int, bad: int) -> tuple[Trajectory, ...]:
+        rows = [
+            Trajectory(
+                case_id=f"v{i}",
+                tenant_id="acme",
+                activities=("A", "B"),
+                attributes={},
+                episode_ids=(),
+            )
+            for i in range(good)
+        ]
+        rows += [
+            Trajectory(
+                case_id=f"v{good + i}",
+                tenant_id="acme",
+                activities=("A", "C"),
+                attributes={},
+                episode_ids=(),
+            )
+            for i in range(bad)
+        ]
+        return tuple(rows)
+
+    weak = run_learning_rounds(
+        _round(_strong_cases(), validation_trajectories=_validation(4, 6)),
+        rounds=1,
+        reflect=reflect,
+        measures_for=lambda candidate, delta: _measures(),
+        candidate_id_for=_candidate_ids(),
+    )
+    assert weak.promoted_keys == ()
+    assert all(row.status == "trial" for row in weak.fact_rows)
+
+    strong = run_learning_rounds(
+        _round(_strong_cases(), validation_trajectories=_validation(10, 0)),
+        rounds=1,
+        reflect=reflect,
+        measures_for=lambda candidate, delta: _measures(),
+        candidate_id_for=_candidate_ids(),
+    )
+    assert strong.promoted_keys == (("tenant", "response(A, B)"),)
 
 
 def test_f_fact_dau_vao_trial_duoc_nang_qua_cong():

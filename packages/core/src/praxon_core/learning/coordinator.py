@@ -341,6 +341,10 @@ class LearningRound:
     chép verdict vào hàng `run`: chạy lại + gap rỗng → `reproducible`,
     chạy lại + có gap → `not_reproducible` + tên gap; không phải chạy
     lại → verdict NULL.
+
+    `validation_trajectories` (R2 Đường A, 08/12/2026) là cửa sổ
+    validation rời khỏi phần học và phần đo (phần hiệu chỉnh khi đo
+    trên test) truyền cho cổng nâng cấp; rỗng = cổng cũ nguyên vẹn.
     """
 
     tenant_id: str
@@ -368,6 +372,7 @@ class LearningRound:
     config_hash_no_budget: str = ""
     is_rerun: bool = False
     repro_gaps: tuple[str, ...] = ()
+    validation_trajectories: tuple[Trajectory, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1026,7 +1031,12 @@ def _run_learning_chain(
                         condition=fact.condition,
                     )
                 )
-        result = evaluate_promotions(trial_facts, round_trajectories, round.rule_table)
+        result = evaluate_promotions(
+            trial_facts,
+            round_trajectories,
+            round.rule_table,
+            validation_trajectories=round.validation_trajectories,
+        )
         measures_by_key = {(m.scope, m.canonical_key): m for m in result.measures}
         for key in result.promoted_keys:
             if key in last_index:

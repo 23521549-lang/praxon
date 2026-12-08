@@ -135,7 +135,7 @@ from praxon_core.learning.curator import (
     FactRead,
     InsightSource,
 )
-from praxon_core.learning.generator import EpisodeRow
+from praxon_core.learning.generator import EpisodeRow, Trajectory
 from praxon_core.learning.measures import Measures
 from praxon_core.learning.reflector import Reflector, ReflectorBatchError
 from praxon_core.learning.rules import Policy, default_rule_table
@@ -258,6 +258,8 @@ class TenantRoundData:
     valid_start: datetime
     data_hash: str
     origin_date: datetime | None = None
+    validation_trajectories: tuple[Trajectory, ...] = ()
+    measure_split: str = "calibration"
 
 
 def _episode_rows_for_xes_trace(
@@ -363,15 +365,25 @@ def load_synthetic_round_data(
     return results
 
 
-def load_bpic_round_data(*, cache_dir: Path) -> list[TenantRoundData]:
+def load_bpic_round_data(
+    *, cache_dir: Path, measure_split: str = "calibration"
+) -> list[TenantRoundData]:
     """Năm đô thị BPIC 2015: học / hiệu chỉnh / đo theo lệnh chia 60/20/20.
 
-    Vòng học học trên phần HỌC; đo bốn chỉ số trên phần HIỆU CHỈNH
-    (đáp án khám phá trên trace hiệu chỉnh, ngưỡng 0,5/0,5 cố định).
-    Phần ĐO không đọc, không chạy, không ghi — chỉ dùng ở 12.2 sau khóa.
+    `measure_split="calibration"` (mặc định, giao thức Cổng 1): vòng học
+    học trên phần HỌC; đo bốn chỉ số trên phần HIỆU CHỈNH (đáp án khám
+    phá trên trace hiệu chỉnh, ngưỡng 0,5/0,5 cố định). Phần TEST không
+    đọc — chỉ dùng ở 12.2 sau khóa.
+
+    `measure_split="test"` (R2 Đường A, Thuận duyệt 08/12/2026): đo trên
+    phần TEST (đáp án khám phá trên trace test, cùng ngưỡng); phần HIỆU
+    CHỈNH thành cửa sổ validation của cổng nâng cấp, rời tuyệt đối khỏi
+    phần đo theo case id. Ba phần rời nhau do lệnh chia 60/20/20.
     `data_hash` chung cả năm đô thị (băm của lệnh chia) gộp qua
     `merge_data_hash`, giống nhau cho cả năm vòng BPIC của một lần chạy.
     """
+    if measure_split not in ("calibration", "test"):
+        raise ValueError(f"measure_split phải là calibration hoặc test, nhận {measure_split!r}")
     splits: list[tuple[BPIC2015Dataset, LogSplit]] = []
     file_hashes: list[str] = []
     for dataset in BPIC2015_DATASETS:
@@ -392,8 +404,10 @@ def load_bpic_round_data(*, cache_dir: Path) -> list[TenantRoundData]:
         path = cache_dir / dataset.xes_filename
         train_ids = frozenset(split.train)
         calibration_ids = frozenset(split.calibration)
+        test_ids = frozenset(split.test)
         train_traces: list[Trace] = []
         calibration_traces: list[Trace] = []
+        test_traces: list[Trace] = []
         episode_rows: list[EpisodeRow] = []
         for xes_trace in iter_traces(path):
             declare_trace = Trace(tuple(event.activity for event in xes_trace.events))
@@ -404,22 +418,41 @@ def load_bpic_round_data(*, cache_dir: Path) -> list[TenantRoundData]:
                 )
             elif xes_trace.case_id in calibration_ids:
                 calibration_traces.append(declare_trace)
-        calibration_rules = discover(
-            calibration_traces,
+            elif measure_split == "test" and xes_trace.case_id in test_ids:
+                test_traces.append(declare_trace)
+        if measure_split == "test":
+            measure_traces = test_traces
+            validation_trajectories = tuple(
+                Trajectory(
+                    case_id=f"validation-{index}",
+                    tenant_id=dataset.slug,
+                    activities=trace.events,
+                    attributes={},
+                    episode_ids=(),
+                )
+                for index, trace in enumerate(calibration_traces)
+            )
+            ground_truth_source = "bpic2015-test-split"
+        else:
+            measure_traces = calibration_traces
+            validation_trajectories = ()
+            ground_truth_source = BPIC_CALIBRATION_SOURCE
+        measure_rules = discover(
+            measure_traces,
             support=GROUND_TRUTH_SUPPORT,
             confidence=GROUND_TRUTH_CONFIDENCE,
         )
         ground_truth = GroundTruth(
             tenant_id=dataset.slug,
-            reference=frozenset(rule.canonical_key for rule in calibration_rules),
-            source=BPIC_CALIBRATION_SOURCE,
+            reference=frozenset(rule.canonical_key for rule in measure_rules),
+            source=ground_truth_source,
             support=GROUND_TRUTH_SUPPORT,
             confidence=GROUND_TRUTH_CONFIDENCE,
         )
         tenant_data = TenantData(
             tenant_id=dataset.slug,
             train_traces=tuple(train_traces),
-            measure_traces=tuple(calibration_traces),
+            measure_traces=tuple(measure_traces),
             ground_truth=ground_truth,
             own_rules=discover(
                 train_traces,
@@ -437,6 +470,8 @@ def load_bpic_round_data(*, cache_dir: Path) -> list[TenantRoundData]:
                 episode_rows=tuple(episode_rows),
                 valid_start=split.train_max_start,
                 data_hash=run_data_hash,
+                validation_trajectories=validation_trajectories,
+                measure_split=measure_split,
             )
         )
     return results
@@ -1032,14 +1067,22 @@ TERMINAL_ENTRY_STATUSES = frozenset({"succeeded", "budget_exceeded", "in_memory"
 
 def completed_entry_keys(
     entries: Sequence[Mapping[str, Any]],
-) -> set[tuple[str, str, str]]:
-    """Khóa (điều kiện, nguồn, tenant) của các mục bản đồ đã kết thúc.
+) -> set[tuple[str, str, str, str]]:
+    """Khóa (điều kiện, nguồn, tenant, phần đo) của các mục bản đồ đã kết thúc.
 
     Driver chạy lại bỏ qua các vòng này thay vì chạy lại từ đầu và ghi
-    mục trùng vào bản đồ; vòng `failed` không bị bỏ qua.
+    mục trùng vào bản đồ; vòng `failed` không bị bỏ qua. Phần đo nằm
+    trong khóa (R2 Đường A): mục đo trên hiệu chỉnh không được làm
+    lượt đo trên test bị bỏ qua lặng lẽ; mục cũ thiếu trường phần đo
+    tính là `calibration`.
     """
     return {
-        (str(entry["condition"]), str(entry["source"]), str(entry["tenant_id"]))
+        (
+            str(entry["condition"]),
+            str(entry["source"]),
+            str(entry["tenant_id"]),
+            str(entry.get("measure_split", "calibration")),
+        )
         for entry in entries
         if entry.get("status") in TERMINAL_ENTRY_STATUSES
     }
@@ -1302,6 +1345,7 @@ def run_model_round(
         token_budget_reserve_per_call=settings.token_budget_reserve_per_call,
         reflector_batch_size=settings.reflector_batch_size,
         config_hash_no_budget=compute_config_hash_without_budget(settings),
+        validation_trajectories=tenant.validation_trajectories,
     )
     started = time.monotonic()
     try:
@@ -1436,6 +1480,9 @@ def run_model_round(
     )
     entry["learning_rounds"] = learning_rounds
     entry["trial_input_facts"] = trial_input_facts
+    entry["measure_split"] = tenant.measure_split
+    entry["validation_min_trials"] = rule_table.policy.promote_validation_min_trials
+    entry["validation_min_confidence"] = rule_table.policy.promote_validation_min_confidence
     entry["promoted_facts"] = len(outcome.promoted_keys)
     entry["duplicates_dropped"] = outcome.duplicates_dropped
     entry["promotion_warning"] = False
@@ -1656,6 +1703,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="fact đầu vào vào vòng ở trạng thái trial, cổng nâng cấp lọc toàn bộ",
     )
+    parser.add_argument(
+        "--measure-split",
+        choices=("calibration", "test"),
+        default="calibration",
+        help="phần đo BPIC: calibration (giao thức Cổng 1, mặc định) hay "
+        "test (R2 Đường A: đo trên test, hiệu chỉnh làm validation cho cổng)",
+    )
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 1:
         print(f"--limit phải >= 1, nhận {args.limit}", file=sys.stderr)
@@ -1688,6 +1742,9 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.measure_split == "test" and args.source not in (BPIC_SOURCE, "all"):
+        print("--measure-split test chỉ áp cho nguồn bpic2015", file=sys.stderr)
+        return 2
     try:
         settings = load_settings(args.config)
     except (OSError, ValueError) as exc:
@@ -1707,6 +1764,21 @@ def main(argv: list[str] | None = None) -> int:
         # Fact đầu vào qua cổng nâng cấp là một phần của cấu hình chạy:
         # checkpoint không được lẫn với lượt fact đầu vào active.
         config_hash = hashlib.sha256(f"{config_hash}:trial_input_facts=1".encode()).hexdigest()
+    if args.measure_split == "test":
+        # Đổi phần đo + cổng validation là đổi giao thức đo: băm kèm dấu
+        # phần đo và dấu vân tay ngưỡng cổng để checkpoint fix2 (đo trên
+        # hiệu chỉnh) không bao giờ lẫn với chuỗi đo trên test.
+        policy = default_rule_table().policy
+        fingerprint = (
+            f"tail={policy.promote_tail_fraction}/{policy.promote_tail_min_trials}"
+            f"/{policy.promote_tail_min_confidence}"
+            f":posterior={policy.promote_probability}"
+            f":validation={policy.promote_validation_min_trials}"
+            f"/{policy.promote_validation_min_confidence}"
+        )
+        config_hash = hashlib.sha256(
+            f"{config_hash}:measure_split=test:policy={fingerprint}".encode()
+        ).hexdigest()
     code_commit = args.code_commit or _git_head()
     if code_commit is None:
         print(
@@ -1747,7 +1819,9 @@ def main(argv: list[str] | None = None) -> int:
         if SYNTHETIC_SOURCE in sources:
             round_data[SYNTHETIC_SOURCE] = load_synthetic_round_data(seed=args.seed)
         if BPIC_SOURCE in sources:
-            round_data[BPIC_SOURCE] = load_bpic_round_data(cache_dir=args.cache_dir)
+            round_data[BPIC_SOURCE] = load_bpic_round_data(
+                cache_dir=args.cache_dir, measure_split=args.measure_split
+            )
     except (FileNotFoundError, ValueError) as exc:
         print(f"lỗi dữ liệu: {exc}", file=sys.stderr)
         return 1
@@ -1797,7 +1871,7 @@ def main(argv: list[str] | None = None) -> int:
             tenants = round_data[source]
             sets = fact_sets[source]
             for tenant in tenants:
-                if (condition, source, tenant.tenant_id) in done_keys:
+                if (condition, source, tenant.tenant_id, tenant.measure_split) in done_keys:
                     print(
                         f"bỏ qua {condition}/{source}/{tenant.tenant_id}: "
                         "đã kết thúc trong bản đồ"

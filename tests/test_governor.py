@@ -620,10 +620,14 @@ children = []
     assert table.policy.promote_tail_fraction == 0.2
     assert table.policy.promote_tail_min_trials == 8
     assert table.policy.promote_tail_min_confidence == 0.95
+    assert table.policy.promote_validation_min_trials == 5
+    assert table.policy.promote_validation_min_confidence == 0.90
     default = default_rule_table()
     assert default.policy.promote_tail_fraction == 0.2
     assert default.policy.promote_tail_min_trials == 8
     assert default.policy.promote_tail_min_confidence == 0.95
+    assert default.policy.promote_validation_min_trials == 5
+    assert default.policy.promote_validation_min_confidence == 0.90
 
 
 def test_cong_nang_cap_luat_manh_o_duoi_duoc_nang():
@@ -706,3 +710,64 @@ def test_cong_nang_cap_dieu_kien_chi_dem_case_khop():
     assert result.promoted_keys == ()
     assert result.measures[0].tail_trials == 0
     assert result.measures[0].trials == 40
+
+
+def test_cong_validation_rong_bang_cong_cu():
+    # Không truyền validation: kết quả bằng cổng cũ (R2 không đổi hành vi).
+    trajectories = [_trajectory(f"c{i}", ("A", "B")) for i in range(50)]
+    table = default_rule_table()
+    without = evaluate_promotions([_trial_fact()], trajectories, table)
+    with_empty = evaluate_promotions(
+        [_trial_fact()], trajectories, table, validation_trajectories=()
+    )
+    assert with_empty.promoted_keys == without.promoted_keys == (("tenant", "response(A, B)"),)
+    assert with_empty.measures[0].validation_trials == 0
+    assert with_empty.measures[0].promoted
+
+
+def test_cong_validation_truot_thi_khong_nang_du_qua_duoi():
+    # Qua đuôi + hậu nghiệm nhưng cửa sổ validation yếu (4/10 đúng):
+    # cổng R2 chặn lại — đúng cơ chế trôi train → hiệu chỉnh.
+    trajectories = [_trajectory(f"c{i}", ("A", "B")) for i in range(50)]
+    validation = [_trajectory(f"v{i}", ("A", "B")) for i in range(4)]
+    validation += [_trajectory(f"v{i}", ("A", "C")) for i in range(4, 10)]
+    result = evaluate_promotions(
+        [_trial_fact()],
+        trajectories,
+        default_rule_table(),
+        validation_trajectories=validation,
+    )
+    assert result.promoted_keys == ()
+    measure = result.measures[0]
+    assert (measure.validation_successes, measure.validation_trials) == (4, 10)
+    assert measure.validation_confidence == 0.4
+    assert not measure.promoted
+
+
+def test_cong_validation_thieu_lan_thu_thi_khong_nang():
+    trajectories = [_trajectory(f"c{i}", ("A", "B")) for i in range(50)]
+    validation = [_trajectory(f"v{i}", ("A", "B")) for i in range(3)]
+    result = evaluate_promotions(
+        [_trial_fact()],
+        trajectories,
+        default_rule_table(),
+        validation_trajectories=validation,
+    )
+    assert result.promoted_keys == ()
+    assert result.measures[0].validation_trials == 3
+
+
+def test_cong_validation_qua_ca_hai_thi_nang():
+    trajectories = [_trajectory(f"c{i}", ("A", "B")) for i in range(50)]
+    validation = [_trajectory(f"v{i}", ("A", "B")) for i in range(10)]
+    result = evaluate_promotions(
+        [_trial_fact()],
+        trajectories,
+        default_rule_table(),
+        validation_trajectories=validation,
+    )
+    assert result.promoted_keys == (("tenant", "response(A, B)"),)
+    measure = result.measures[0]
+    assert (measure.validation_successes, measure.validation_trials) == (10, 10)
+    assert measure.validation_confidence == 1.0
+    assert measure.promoted
