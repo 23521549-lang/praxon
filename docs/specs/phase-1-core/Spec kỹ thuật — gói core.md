@@ -73,7 +73,7 @@ Ba vai của ACE giữ nguyên; thêm Governor để quyết, Applier và Promot
 | Vai | Đầu vào | Đầu ra | Gọi mô hình |
 | --- | --- | --- | --- |
 | Generator | Một lô case từ `episode` của một tenant | `Trajectory`: trình tự hoạt động thật kèm thuộc tính case | Không, phát lại trace |
-| Reflector | Lô trajectory hoặc tài liệu quy trình của tenant, cùng fact hiện hành của tenant và của `global` | `Insight`: ràng buộc Declare đề xuất, kèm case làm bằng chứng | Có, một lần mỗi lô, giải mã có ràng buộc theo JSON schema Declare |
+| Reflector | Lô trajectory hoặc tài liệu quy trình của tenant, cùng fact hiện hành của tenant và của `global` | `Insight`: ràng buộc Declare đề xuất, kèm case làm bằng chứng | Có, tối đa hai lần mỗi lô (lượt chính; lượt riêng cho response với schema ép mẫu khi lượt chính không sinh luật response nào — gói 6S S5b, 02/12/2026), giải mã có ràng buộc theo JSON schema Declare |
 | Curator | Insight, fact hiện hành | `Delta`: `ADD`, `CONFIRM`, `CONTRADICT`, `RETIRE` — thành `Candidate` | Không ở lát cắt này |
 | Governor | Candidate, bảng luật, số đo trên `episode` | `Decision`: tự duyệt, cần người duyệt, từ chối, chờ thêm dữ liệu | Không, thuần luật |
 | Applier | Candidate đã duyệt cho một tenant | Ghi `fact` vào scope của tenant đó | Không |
@@ -118,11 +118,11 @@ Governor nạp một bảng luật có thứ tự, duyệt từ trên xuống, l
 | 8 | Fact đang trial | Người duyệt chọn bật sớm, ghi điều khoản rubric | Lên active, ghi decided\_by; luật 4 vẫn gỡ nếu dữ liệu sau đó bác bỏ |
 | 9 | Còn lại | — | Chờ thêm dữ liệu |
 
-**Cổng Beta, nói đơn giản.** Mỗi luật ở `trial` có một ước lượng độ tin kèm độ chắc chắn. Ước lượng khởi đầu từ tiên nghiệm — độ tin của luật trong global nếu luật đến từ global, ngược lại là phẳng — với độ mạnh tương đương 4 case. Mỗi trace của tenant cập nhật ước lượng. Luật lên chính thức khi gần như chắc rằng độ tin trên 0,7, và bị gỡ khi gần như chắc rằng không. Không có số trace tối thiểu cố định: luật rõ ràng lên nhanh, luật mập mờ chờ lâu hơn.
+**Cổng Beta, nói đơn giản.** Mỗi luật ở `trial` có một ước lượng độ tin kèm độ chắc chắn. Ước lượng khởi đầu từ tiên nghiệm — độ tin của luật trong global nếu luật đến từ global, ngược lại là phẳng — với độ mạnh tương đương 2 case. Mỗi trace của tenant cập nhật ước lượng. Luật lên chính thức khi gần như chắc rằng độ tin trên 0,7, và bị gỡ khi gần như chắc rằng không. Không có số trace tối thiểu cố định: luật rõ ràng lên nhanh, luật mập mờ chờ lâu hơn.
 
 Mô phỏng ngày 3/10 trên log có 15% trace nhiễu cho thấy cách này đạt 100% luật đúng, nhanh nhất trong bốn cách đã thử, không áp sai luật nào — kể cả với tenant thiểu số có 40% case làm theo số đông. Ngưỡng cố định trước đây kẹt ở 87%.
 
-**Tiên nghiệm một mình không bao giờ đưa luật lên chính thức.** Độ mạnh tiên nghiệm quá cao thì luật trong gói thành chính thức trước khi tenant có trace nào, kể cả luật sai: mô phỏng 2.000 tenant cho thấy ở độ mạnh 20, luật sai được áp ngay từ đầu và chỉ bị gỡ sau 15 đến 78 trace. Trần an toàn phụ thuộc độ tin khai trong gói: dưới 10,3 ở độ tin 0,95, nhưng chỉ dưới 7,4 ở độ tin 1,0. Vì vậy bất biến kiểm theo từng luật lúc nạp gói: xác suất hậu nghiệm tính từ tiên nghiệm một mình phải dưới ngưỡng 0,95, không thì từ chối nạp cả gói. Độ mạnh mặc định 4 an toàn với mọi độ tin.
+**Tiên nghiệm một mình không bao giờ đưa luật lên chính thức.** Độ mạnh tiên nghiệm quá cao thì luật trong gói thành chính thức trước khi tenant có trace nào, kể cả luật sai: mô phỏng 2.000 tenant cho thấy ở độ mạnh 20, luật sai được áp ngay từ đầu và chỉ bị gỡ sau 15 đến 78 trace. Trần an toàn phụ thuộc độ tin khai trong gói: dưới 10,3 ở độ tin 0,95, nhưng chỉ dưới 7,4 ở độ tin 1,0. Vì vậy bất biến kiểm theo từng luật lúc nạp gói: xác suất hậu nghiệm tính từ tiên nghiệm một mình phải dưới ngưỡng 0,95, không thì từ chối nạp cả gói. Độ mạnh mặc định 2 an toàn với mọi độ tin.
 
 **Cổng nâng phạm vi.** Bỏ phiếu đơn thuần — đủ k tenant cùng học được thì nâng — đã bị phép thử bác bỏ: khi các tenant đa số giống nhau, luật của nhóm đa số lọt vào `global` và áp sai cho tenant thiểu số. Hai phương án sống sót, chọn sau khi chạy bộ chuẩn bán tổng hợp và BPIC 2015:
 
@@ -131,7 +131,7 @@ Mô phỏng ngày 3/10 trên log có 15% trace nhiễu cho thấy cách này đ�
 
 Ở dữ liệu mô phỏng hai phương án hòa nhau. Với doanh nghiệp vừa cài và chưa có dữ liệu thì cả hai đều áp sai, nên luật 6 là bắt buộc dù chọn phương án nào.
 
-Các tham số 0,7; 0,95; 0,05; độ mạnh tiên nghiệm 4 và phần tối thiểu 30 case lấy từ mô phỏng, nằm trong tệp cấu hình chính sách và hiệu chỉnh trên phần hiệu chỉnh của BPIC 2015 ở tuần 4. Độ mạnh tiên nghiệm hiệu chỉnh trên ít nhất ba giá trị, và chỉ trong vùng bất biến tiên nghiệm cho phép.
+Các tham số 0,7; 0,95; 0,05; độ mạnh tiên nghiệm 2 và phần tối thiểu 30 case lấy từ mô phỏng, nằm trong tệp cấu hình chính sách và hiệu chỉnh trên phần hiệu chỉnh của BPIC 2015 ở tuần 4. Độ mạnh tiên nghiệm hiệu chỉnh trên ít nhất ba giá trị, và chỉ trong vùng bất biến tiên nghiệm cho phép.
 
 **Mỗi quyết định phải giải thích được.** Governor ghi vào `candidate` số hiệu luật đã khớp và giá trị các đại lượng lúc đánh giá. Chạy lại Governor trên cùng candidate và cùng bảng luật phải ra đúng quyết định cũ.
 
@@ -201,12 +201,12 @@ Mọi mục dưới đây đều có một cách kiểm tự động đi kèm.
 | Truy cập dữ liệu | Chỉ qua module repository | import-linter cấm driver cơ sở dữ liệu ngoài `repositories` |
 | Giấy phép phụ thuộc | Core không phụ thuộc thư viện AGPL hay không có giấy phép | pip-licenses trong CI, khớp một phần theo từ khóa AGPL, GPL và UNKNOWN vì mỗi gói khai một kiểu; chạy trần, không qua ống dẫn, vì ống dẫn nuốt mã thoát |
 | Cách ly tenant | RLS trong cơ sở dữ liệu | Bộ test tích hợp chạy dưới đúng vai ứng dụng, không bao giờ dưới tài khoản quản trị |
-| Bất biến dữ liệu | Quyền theo vai, exclusion constraint, ràng buộc duy nhất | Cùng bộ test tích hợp: 21 phép tấn công phải bị chặn |
+| Bất biến dữ liệu | Quyền theo vai, exclusion constraint, ràng buộc duy nhất | Cùng bộ test tích hợp: 25 phép tấn công phải bị chặn |
 | Kiểu dữ liệu | Chú thích kiểu đầy đủ; `Trajectory`, `Insight`, `Delta`, `Candidate`, `Decision` là kiểu có khai báo | mypy strict trên `core` |
 | Cấu hình | Một đối tượng settings có kiểu, nạp từ một tệp | Bước CI tìm os.environ và getenv ngoài module settings; import-linter không chặn được thuộc tính nên không dùng nó cho việc này |
 | Định dạng và lint | ruff, ruff format | CI gate |
 | Gói luật | Tiên nghiệm một mình không đưa luật nào lên chính thức, kiểm theo độ tin của từng luật | Validator Pydantic từ chối nạp gói; unit test: gói có luật độ tin 1,0 với độ mạnh 8 phải bị từ chối |
-| Dữ liệu bên thứ ba | Log BPIC và bộ 104 câu tải lúc chạy, không nằm trong kho | Bước CI chặn tệp .xes, .csv và .gz trong kho ngoài thư mục fixture của test |
+| Dữ liệu bên thứ ba | Log BPIC và bộ 104 câu tải lúc chạy, không nằm trong kho | Bước CI chặn tệp .xes, .csv, .gz và .xlsx trong kho ngoài thư mục fixture của test |
 | Hiệu năng khám phá | Lọc trước theo support × confidence, chỉ mục vị trí đầu và cuối | Test CI: log giả cỡ đô thị 1, không lọc trước, dưới 30 giây trên CPU; cùng tập luật với bản duyệt thẳng trên lát nhỏ |
 | Phần đo khóa | Cấu hình khóa bằng commit trước khi chạm phần đo | Test tích hợp: bộ điều phối từ chối run trên phần đo khi config\_hash khác bản đã khóa |
 | Cổng tool | Mọi tool call đi qua ToolGateway; quyết định của người dùng chỉ vào qua Candidate | import-linter cấm client MCP và SDK agent ngoài thư mục gateway và adapter; test hợp đồng với cổng giả; test bảng event từ chối UPDATE và DELETE |
