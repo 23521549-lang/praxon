@@ -26,6 +26,7 @@ from tools.kaggle.driver_11_2 import (
     document_facts,
     eval_fact_to_fact_read,
     fact_read_to_eval_fact,
+    load_bpic_round_data,
     load_manifest,
     load_synthetic_round_data,
     load_wabo_rules,
@@ -37,6 +38,8 @@ from tools.kaggle.driver_11_2 import (
     wabo_facts,
 )
 
+from praxon_core.datasets.bpic2015 import BPIC2015_DATASETS
+from praxon_core.datasets.split import split_log
 from praxon_core.declare.miner import Rule
 from praxon_core.eval.experiments import (
     CONSENSUS,
@@ -578,12 +581,20 @@ def test_khoa_muc_da_ket_thuc_bo_qua_failed() -> None:
             "tenant_id": "acme",
             "status": "in_memory",
         },
+        {
+            "condition": POOLED,
+            "source": "bpic2015",
+            "tenant_id": "m4",
+            "status": "succeeded",
+            "measure_split": "test",
+        },
         {"condition": POOLED, "source": "bpic2015", "tenant_id": "m3", "status": "failed"},
     ]
     assert completed_entry_keys(entries) == {
-        (POOLED, "bpic2015", "m1"),
-        (POOLED, "bpic2015", "m2"),
-        (DECLARE_ONLY, "synthetic", "acme"),
+        (POOLED, "bpic2015", "m1", "calibration"),
+        (POOLED, "bpic2015", "m2", "calibration"),
+        (DECLARE_ONLY, "synthetic", "acme", "calibration"),
+        (POOLED, "bpic2015", "m4", "test"),
     }
     assert completed_entry_keys([]) == set()
 
@@ -591,3 +602,49 @@ def test_khoa_muc_da_ket_thuc_bo_qua_failed() -> None:
 def test_carried_wall_time_am_bi_tu_choi() -> None:
     """--carried-wall-time âm là tham số không hợp lệ (mã 2, trước khi nạp cấu hình)."""
     assert main(["--config", "khong-ton-tai.toml", "--carried-wall-time", "-1"]) == 2
+
+
+def test_measure_split_test_voi_nguon_gia_bi_tu_choi() -> None:
+    """--measure-split test chỉ cho BPIC (R2 Đường A); nguồn giả bị từ chối mã 2."""
+    assert (
+        main(
+            [
+                "--config",
+                "khong-ton-tai.toml",
+                "--source",
+                "synthetic",
+                "--measure-split",
+                "test",
+            ]
+        )
+        == 2
+    )
+
+
+def test_measure_split_la_bi_tu_choi() -> None:
+    with pytest.raises(ValueError, match="measure_split"):
+        load_bpic_round_data(cache_dir=Path("/khong-ton-tai"), measure_split="la")
+
+
+def test_measure_split_test_ba_phan_roi_nhau() -> None:
+    """Đo trên test: measure = test, validation = hiệu chỉnh, rời nhau theo case id."""
+    cache = Path.home() / ".cache/praxon/bpic2015"
+    if not cache.is_dir():
+        pytest.skip("không có cache BPIC 2015")
+    tenants = load_bpic_round_data(cache_dir=cache, measure_split="test")
+    assert len(tenants) == 5
+    datasets = {dataset.slug: dataset for dataset in BPIC2015_DATASETS}
+    for tenant in tenants:
+        assert tenant.measure_split == "test"
+        assert tenant.tenant_data.ground_truth.source == "bpic2015-test-split"
+        assert len(tenant.tenant_data.measure_traces) > 0
+        assert len(tenant.validation_trajectories) > 0
+        # Ba phần rời nhau theo case id của lệnh chia 60/20/20.
+        dataset = datasets[tenant.tenant_id]
+        split = split_log(cache / dataset.xes_filename, dataset.municipality)
+        assert len(tenant.tenant_data.train_traces) == len(split.train)
+        assert len(tenant.validation_trajectories) == len(split.calibration)
+        assert len(tenant.tenant_data.measure_traces) == len(split.test)
+        assert not (set(split.train) & set(split.calibration))
+        assert not (set(split.calibration) & set(split.test))
+        assert not (set(split.train) & set(split.test))

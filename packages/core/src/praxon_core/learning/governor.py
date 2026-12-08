@@ -172,6 +172,9 @@ class PromotionMeasure:
     trials: int
     posterior_probability: float
     promoted: bool
+    validation_successes: int = 0
+    validation_trials: int = 0
+    validation_confidence: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -251,8 +254,9 @@ def evaluate_promotions(
     trial_facts: Sequence[TrialFact],
     trajectories: Sequence[Trajectory],
     table: RuleTable,
+    validation_trajectories: Sequence[Trajectory] = (),
 ) -> PromotionResult:
-    """Cổng nâng cấp trial → active (gói 6S S1+S2, 02/12/2026).
+    """Cổng nâng cấp trial → active (gói 6S S1+S2, 02/12/2026; R2 08/12/2026).
 
     Hàm thuần: nhận fact trial + trajectory phần học theo thứ tự case,
     trả khóa được nâng kèm số đo từng khóa. Fact trùng `(scope,
@@ -267,7 +271,13 @@ def evaluate_promotions(
     - hậu nghiệm Beta trên bằng chứng toàn phần học đạt
       P(X ≥ confidence_threshold) ≥ `promote_probability`, với tiên
       nghiệm trung tính (độ tin 0,5, độ mạnh mặc định của chính sách —
-      cùng cách `build_measures_for` của driver đếm `beta_prob`).
+      cùng cách `build_measures_for` của driver đếm `beta_prob`);
+    - nếu `validation_trajectories` không rỗng: bằng chứng trên cửa sổ
+      validation (phần dữ liệu rời khỏi phần học và phần đo — R2
+      Đường A: phần hiệu chỉnh khi đo trên test) có ít nhất
+      `promote_validation_min_trials` lần thử và tỉ lệ thành công ≥
+      `promote_validation_min_confidence`. Validation rỗng thì điều
+      kiện này bỏ qua — hành vi cổng cũ nguyên vẹn.
     """
     policy = table.policy
     distinct: dict[tuple[str, str], TrialFact] = {}
@@ -305,6 +315,20 @@ def evaluate_promotions(
             and tail_confidence >= policy.promote_tail_min_confidence
             and posterior >= policy.promote_probability
         )
+        if validation_trajectories:
+            validation_successes, validation_trials = _promotion_evidence(
+                fact, validation_trajectories
+            )
+            validation_confidence = (
+                validation_successes / validation_trials if validation_trials else 0.0
+            )
+            promoted = (
+                promoted
+                and validation_trials >= policy.promote_validation_min_trials
+                and validation_confidence >= policy.promote_validation_min_confidence
+            )
+        else:
+            validation_successes, validation_trials, validation_confidence = 0, 0, 0.0
         measures.append(
             PromotionMeasure(
                 scope=scope,
@@ -316,6 +340,9 @@ def evaluate_promotions(
                 trials=trials,
                 posterior_probability=posterior,
                 promoted=promoted,
+                validation_successes=validation_successes,
+                validation_trials=validation_trials,
+                validation_confidence=validation_confidence,
             )
         )
         if promoted:

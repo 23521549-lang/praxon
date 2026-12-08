@@ -12,6 +12,8 @@ min_matching_cases = 30
 promote_tail_fraction = 0.2
 promote_tail_min_trials = 8
 promote_tail_min_confidence = 0.95
+promote_validation_min_trials = 5
+promote_validation_min_confidence = 0.90
 
 [[rules]]
 id = 1
